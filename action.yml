@@ -1,0 +1,62 @@
+name: steam-release-doctor
+description: Check a Steam release build folder before shipping.
+author: sik8h
+
+inputs:
+  build-dir:
+    description: Path to the build folder to check.
+    required: true
+  assets:
+    description: Optional path to the Steam store/library artwork folder.
+    required: false
+    default: ""
+  ai-disclosure:
+    description: Optional path to the AI disclosure declaration file.
+    required: false
+    default: ""
+  fail-on:
+    description: "Severity that fails the check: error, warning, or never."
+    required: false
+    default: error
+  extra-args:
+    description: >-
+      Extra arguments passed to the check command. This is an intentional
+      free-form input: it is split on whitespace and appended as-is, so only
+      pass values you control. Arguments containing spaces are not supported
+      here; use the dedicated inputs for paths.
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+
+    # Inputs are passed through env and quoted, never interpolated into the
+    # script, so a path cannot inject shell commands. extra-args is the one
+    # deliberate exception: it is word-split and appended (see its input
+    # description).
+    - name: Run steam-release-doctor
+      shell: bash
+      env:
+        SRD_BUILD_DIR: ${{ inputs.build-dir }}
+        SRD_ASSETS: ${{ inputs.assets }}
+        SRD_AI_DISCLOSURE: ${{ inputs.ai-disclosure }}
+        SRD_FAIL_ON: ${{ inputs.fail-on }}
+        SRD_EXTRA_ARGS: ${{ inputs.extra-args }}
+        SRD_SCRIPT: ${{ github.action_path }}/steam_release_doctor.py
+      run: |
+        args=(check "$SRD_BUILD_DIR" --format github --fail-on "$SRD_FAIL_ON")
+        if [ -n "$SRD_ASSETS" ]; then
+          args+=(--assets "$SRD_ASSETS")
+        fi
+        if [ -n "$SRD_AI_DISCLOSURE" ]; then
+          args+=(--ai-disclosure "$SRD_AI_DISCLOSURE")
+        fi
+        # Intentional word splitting for the free-form extra-args input.
+        # shellcheck disable=SC2206
+        extra=($SRD_EXTRA_ARGS)
+        python "$SRD_SCRIPT" "${args[@]}" "${extra[@]}"

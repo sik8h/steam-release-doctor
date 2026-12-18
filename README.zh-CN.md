@@ -1,0 +1,259 @@
+# steam-release-doctor
+
+[English](README.md) · [한국어](README.ko.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Español](README.es.md)
+
+一款在 Steam 发布前检查构建文件夹的 CLI。指定要上传的文件夹，它会静态
+检查常混入 depot 的机械性错误：残留的 `steam_appid.txt`、缺失的 DLL、
+调试符号、秘密文件、错误的胶囊图尺寸，以及尚未准备的 AI 披露草稿。
+
+本工具为非官方工具，与 Valve 无关，也未获得 Valve 的背书。
+
+## 运行要求
+
+- Python 3.9 或更高版本
+- 无第三方依赖（仅使用 Python 标准库）
+
+## 安装与运行
+
+克隆仓库后可直接运行：
+
+```bash
+python3 steam_release_doctor.py check <build_dir>
+```
+
+也可以安装后使用控制台命令：
+
+```bash
+pip install .
+steam-release-doctor check <build_dir>
+```
+
+## 用法
+
+```text
+steam-release-doctor check <build_dir> [options]
+steam-release-doctor check-scripts <path> [options]
+steam-release-doctor init-config [path]
+steam-release-doctor completion bash|zsh|fish
+steam-release-doctor --version
+```
+
+`check` 选项：
+
+| 选项 | 含义 |
+| --- | --- |
+| `--assets DIR` | 同时检查 `DIR` 中的商店/库图片（尺寸见下） |
+| `--ai-disclosure FILE` | 检查 AI 披露草稿文件是否已准备 |
+| `--require-ai-disclosure` | 缺少 AI 披露草稿时视为错误 |
+| `--config FILE` | 从配置文件读取设置（见 `init-config`） |
+| `--format text\|json\|github\|sarif\|html` | 输出格式（默认 `text`） |
+| `--fail-on error\|warning\|never` | 使退出码为 1 的最低严重程度 |
+| `--max-file-mb N` | 对大于 `N` MB 的单个文件发出警告 |
+| `--max-total-mb N` | 整个构建大于 `N` MB 时发出警告 |
+| `--expect-exe NAME` | 必须存在此名称的可执行文件 |
+| `--require-steam-api` | 必须存在 Steam API 库 |
+| `--ignore GLOB` | 忽略与此 glob 模式匹配的路径 |
+| `--duplicates` | 同时报告浪费 depot 空间的重复文件 |
+| `--scripts PATH` | 同时检查 `PATH` 处的 SteamPipe VDF 脚本（见下） |
+| `--scan-content` | 与 `--scripts`（或 `check-scripts`）一起使用：扫描映射文件内容中的秘密模式（可选功能，见下） |
+| `--baseline FILE` | 抑制基线 `FILE` 中记录的已知发现（见下） |
+| `--write-baseline FILE` | 将当前发现作为基线 JSON 记录到 `FILE` |
+| `--output FILE` | 将报告写入 `FILE` 而不是标准输出（见下） |
+
+`init-config [path]` 会写出一个配置模板，可编辑后通过 `--config` 传回。
+配置键包括 `ignore`、`expect_exe`、`max_file_mb`、`max_total_mb`、
+`require_steam_api`、`fail_on`、`assets`、`ai_disclosure`、
+`require_ai_disclosure`、`scripts`、`scan_content` 和 `duplicates`。
+配置文件中的相对路径以配置文件所在文件夹为基准解析，命令行选项优先于
+配置值。`check-scripts` 也接受 `--config`（应用 `scan_content` 和
+`fail_on` 键）。
+
+`completion bash|zsh|fish` 会将 shell 补全脚本输出到标准输出，例如
+`source <(steam-release-doctor completion bash)`。
+
+### 退出码
+
+| 代码 | 含义 |
+| --- | --- |
+| 0 | 没有达到 `--fail-on` 严重程度的发现 |
+| 1 | 存在达到 `--fail-on` 严重程度的发现 |
+| 2 | 用法或 I/O 错误（例如构建文件夹不存在） |
+
+## 检查项目
+
+### 构建文件夹
+
+- 构建中残留的 `steam_appid.txt`（错误）。Valve 文档要求不要随构建发布
+  这个开发用文件，因为它会覆盖 Steam 提供的 App ID。
+- 找不到可执行文件，或缺少 `--expect-exe` 指定的可执行文件。空的 `.app`
+  包不算可执行文件，其中必须在 `Contents/MacOS` 下有可执行文件。
+- Steam API 库缺失（使用 `--require-steam-api` 时），或其架构与可执行
+  文件不一致。
+- Windows 可执行文件导入的（PE 导入表）非系统 DLL：如果构建中完全没有，
+  为错误；如果只存在于与可执行文件不同的文件夹中，为警告（加载器搜索
+  路径问题）。
+- 调试符号，以及 Unity 的 `*_DoNotShip` /
+  `*_BackUpThisFolder_ButDontShipItWithYourGame` 文件夹。
+- `.log`、`.dmp`、`.DS_Store` 等开发残留文件。
+- FIFO、设备文件等特殊文件不会被打开，而是以警告形式报告并跳过。
+- 秘密文件（`.env`、私钥文件）和文件内容中的秘密模式。4 MiB 及以下的文件
+  不论扩展名都会检查，但包含 NUL 字节的二进制文件会跳过。超过 4 MiB 的
+  文件只检查开头和结尾各 512 KiB，并以信息形式报告这是部分检查。匹配到的
+  秘密值绝不会被打印。
+- 过大的单个文件、构建总大小，以及（使用 `--duplicates` 时）重复文件。
+- 空文件和空文件夹。
+- 仅大小写不同的文件名冲突，以及 Windows 保留名称
+  （`CON`、`PRN`、`AUX`、`NUL`、`COM1`–`COM9`、`LPT1`–`LPT9`）。
+- Linux/macOS 二进制文件缺少执行权限位。
+- 看起来像开发构建或调试构建的文件名。
+
+### 商店/库图片（`--assets`）
+
+图片文件通过文件名关键词识别：`header`、`small`、`main`、`vertical`、
+`library_capsule`、`library_header`、`hero`、`logo`、`screenshot`。
+预期尺寸遵循 Valve 的 Steamworks 文档（自 2024 年 8 月起为现行尺寸，
+旧尺寸不再被接受）。
+
+| 资产 | 尺寸 |
+| --- | --- |
+| 头部胶囊图 | 920×430 |
+| 小胶囊图 | 462×174 |
+| 主胶囊图 | 1232×706 |
+| 垂直胶囊图 | 748×896 |
+| 库胶囊图 | 600×900 |
+| 库头部图 | 920×430 |
+| 库英雄图 | 3840×1240 |
+| 库徽标 | PNG，宽 1280px 或高 720px，带透明度 |
+| 截图 | 至少 5 张，每张至少 1920×1080，16:9 |
+
+### AI 披露（`--ai-disclosure`）
+
+Steam 的内容调查（Content Survey）会询问游戏中是否包含 Pre-Generated
+AI 内容（开发期间用 AI 工具制作并随游戏发布的内容）或 Live-Generated
+AI 内容（游戏运行时由 AI 生成的内容）。本工具只检查你是否准备了说明
+这些内容的披露草稿文件，不会替你提交调查。
+
+### SteamPipe 构建脚本（`check-scripts`、`--scripts`）
+
+`check-scripts <path>` 会在运行 SteamCMD 之前静态检查 SteamPipe VDF 构建
+脚本。`<path>` 可以是单个脚本文件，也可以是包含 `app_build*.vdf` 脚本的
+文件夹。`check --scripts <path>` 会把同样的脚本检查与构建文件夹检查一起
+运行。输出格式（`--format`）、`--fail-on` 和退出码约定与 `check` 相同。
+
+- VDF 语法错误和重复键（例如重复的 `FileMapping` 或 `FileExclusion`）
+  会被保留并检查，不会被悄悄丢弃。
+- 应用脚本与每个 depot 脚本之间的 `AppID`、`Depots`、`DepotID` 一致性。
+- `ContentRoot` 必须存在。相对路径以脚本文件夹为基准解析；depot 级别的
+  `ContentRoot` 覆盖也以应用脚本文件夹为基准解析。
+- `SetLive` 为 `default` 是错误（默认分支不能通过脚本设为上线）。
+  `Preview` 和 `Local` 构建会产生警告。
+- `FileMapping` 匹配、`Recursive` 和 `FileExclusion` 模式：报告匹配不到
+  任何文件的映射，以及 `ContentRoot` 下未被任何 depot 映射的文件。
+- 检查每个 depot 的最终文件集合中不应发布的残留文件：`steam_appid.txt`、
+  `*.pdb` 调试符号、秘密文件和 Unity `*_DoNotShip` 文件夹。被映射的开发
+  残留文件（例如 `.log`、`.DS_Store`）和其他调试符号（`.ilk`、`.dSYM`、
+  `.debug`）会产生警告；最终 depot 集合中没有任何可执行文件时也会警告
+  （对于仅含内容的 depot，这可能是正常的）。
+- 使用 `--scan-content`（可选功能，默认关闭）时，还会扫描最终映射文件的
+  内容，查找疑似秘密的模式，规则与构建文件夹扫描相同：匹配到的秘密值
+  绝不打印，大文件只扫描一部分，并将此作为信息报告。可用于
+  `check-scripts --scan-content` 和 `check --scripts <path> --scan-content`。
+- `InstallScript` 文件必须存在、被映射包含，并包含 `Run Process` 节。
+  还会报告 `FileProperties` 条目、未知键（疑似拼写错误），以及违反
+  `app_build_<AppID>` / `depot_build_<DepotID>` 命名惯例的脚本文件名。
+
+示例脚本位于 `example/steam-scripts/`。其中的 `1234560` 和 `1234561`
+是占位符，不是真实的 App 或 Depot ID；请替换为你自己的 ID。
+
+## CI 示例（GitHub Actions）
+
+```yaml
+- name: Check Steam build folder
+  run: |
+    python3 steam_release_doctor.py check build/windows \
+      --assets marketing/steam \
+      --ai-disclosure docs/ai-disclosure.md \
+      --require-ai-disclosure \
+      --format github
+```
+
+使用 `--format github` 时，发现会以 GitHub Actions 注释形式输出；当发现
+达到 `--fail-on` 严重程度时，退出码会使任务失败。
+
+## 基线、SARIF 与 HTML 输出
+
+如果构建中已有暂时无法修复的已知发现，先把它们记录为基线：
+
+```bash
+python3 steam_release_doctor.py check build/windows \
+  --write-baseline baseline.json
+```
+
+然后在 CI 中传入基线，这样只有新问题才会使任务失败：
+
+```bash
+python3 steam_release_doctor.py check build/windows \
+  --baseline baseline.json --format github
+```
+
+- `--baseline FILE` 会抑制检查代码和路径与基线条目一致的发现。
+  被抑制的数量始终会显示，不会悄悄抑制任何内容。不再与任何发现
+  匹配的基线条目会作为信息报告，以便清理。
+- 格式错误的基线文件是错误，以退出码 2 结束。
+- `--format sarif` 输出 SARIF 2.1.0，可上传到 GitHub code scanning
+  （例如使用 `github/codeql-action/upload-sarif`），发现会出现在
+  仓库的 Security 选项卡中。
+- `--format html` 输出单个自包含的 HTML 报告，不引用任何外部资源：
+  包含摘要和发现表格，被基线抑制的发现会放在折叠部分中。
+- `--output FILE` 可将任意输出格式的报告写入 `FILE`。如果无法写入
+  文件，工具以退出码 2 结束。
+
+例如，可以将 HTML 报告保存为 CI 工件：
+
+```yaml
+- name: Save HTML report
+  if: always()
+  run: |
+    python3 steam_release_doctor.py check build/windows \
+      --format html --output steam-report.html
+- uses: actions/upload-artifact@v4
+  if: always()
+  with:
+    name: steam-release-report
+    path: steam-report.html
+```
+
+## 稳定性约定（1.x）
+
+1.0.0 声明 1.x 系列的稳定接口：
+
+- 命令名称、选项、退出码（0 通过、1 findings、2 用法/输入输出错误）、
+  检查代码（`SRDxxx`）和 JSON 架构键在 1.x 内不会以破坏兼容性的方式
+  更改。
+- 新的检查和新的选项可以在次版本中添加。
+- 如果现有检查的严重程度发生变化，将在 CHANGELOG 中明确说明。
+- 检查代码范围：构建文件夹 SRD001-SRD043，SteamPipe 脚本
+  SRD100-SRD146（包括基线代码 SRD140）。
+
+## 限制
+
+- 仅做静态检查，绝不运行你的游戏。
+- DLL 检查读取 PE 导入表，因此看不到运行时动态加载的库。
+- 超过 4 MiB 的文件的秘密模式检查只查看开头和结尾各 512 KiB，因此可能
+  漏掉藏在大文件中间的秘密。
+- 脚本检查仅限本地：depot 是否已在 App Admin 注册、是否包含在包中、
+  `SetLive` 分支是否存在，都无法在本地验证。
+- 尚未在真实的 Windows 机器上验证。
+- Valve 可随时更改图片尺寸和调查措辞。提交前请重新核对官方文档。
+
+## 官方文档
+
+- 图形资产概览：https://partner.steamgames.com/doc/store/assets
+- 内容调查（包括 AI 披露）：https://partner.steamgames.com/doc/gettingstarted/contentsurvey
+- Steamworks API 概览（包括 `steam_appid.txt`）：https://partner.steamgames.com/doc/sdk/api
+- 上传到 Steam（SteamPipe 脚本）：https://partner.steamgames.com/doc/sdk/uploading
+- 安装脚本：https://partner.steamgames.com/doc/sdk/installscripts
+
+## 许可证
+
+MIT。见 [LICENSE](LICENSE)。

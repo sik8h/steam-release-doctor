@@ -1,0 +1,161 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [1.0.2] - 2026-12-19
+
+### Changed
+
+- Improved check performance on large builds: the secret-content scan
+  and depot file listing are faster on large builds with many files.
+
+## [1.0.1] - 2026-12-19
+
+### Fixed
+
+- Fixed a crash when parsing a VDF build script with very deep section
+  nesting (around 1,000 levels). Such input is now reported as a parse
+  error finding instead of raising `RecursionError` with a traceback.
+  Found by fuzzing the VDF, PE, and image-header parsers with mutated
+  inputs; the PE and image parsers showed no crashes.
+
+## [1.0.0] - 2026-12-19
+
+### Changed
+
+- Declared the 1.x stability contract: command names, options, exit codes
+  (0/1/2), check codes (`SRDxxx`), and JSON schema keys will not change in
+  a breaking way within 1.x. New checks and options may still be added,
+  and any severity change to an existing check will be called out here.
+- Check code ranges at 1.0.0: build folder SRD001-SRD043, SteamPipe
+  scripts SRD100-SRD146 (including the baseline code SRD140).
+
+### Summary of what 1.0.0 includes
+
+- Build folder checks: `steam_appid.txt`, executable and Steam API library
+  presence and architecture, PE import DLL dependencies, debug symbols and
+  `DoNotShip` folders, development leftovers, secret/private files and
+  secret patterns (values never printed), oversized and duplicate files,
+  case-only filename collisions, and Windows reserved names.
+- Store/library artwork size checks (`--assets`) and AI disclosure
+  readiness checks (`--ai-disclosure`) against Valve's published specs.
+- SteamPipe build script checks (`check-scripts`, `check --scripts`):
+  VDF parsing with duplicate keys, AppID/DepotID consistency, `SetLive`,
+  file mapping/exclusion semantics, and the final depot file set.
+- Output formats `text`, `json`, `github`, `sarif`, and `html`, plus
+  `--output`, baseline suppression (`--baseline` / `--write-baseline`),
+  config files, and shell completion generation.
+
+## [0.6.0] - 2026-12-19
+
+### Added
+
+- Extended config keys: `assets`, `ai_disclosure`, `require_ai_disclosure`,
+  `scripts`, `scan_content`, and `duplicates`, in addition to the existing
+  keys. Relative paths in a config file are resolved relative to the config
+  file's folder, and command-line options override config values.
+- `check-scripts --config FILE` support (the `scan_content` and `fail_on`
+  keys apply).
+- `completion bash|zsh|fish` command that prints a shell completion script
+  to standard output.
+
+## [0.5.0] - 2026-12-19
+
+### Added
+
+- `check-scripts --scan-content` (also usable as
+  `check --scripts <path> --scan-content`): opt-in scan of the final mapped
+  depot files' contents for secret-looking patterns. It is off by default,
+  matched secret values are never printed, and large files are only
+  partially scanned, which is reported as info.
+- Warnings when the final depot file set contains no executable (which can
+  still be fine for a content-only depot), and when development leftovers or
+  other debug symbols (`.ilk`, `.dSYM`, `.debug`) are mapped into a depot.
+
+## [0.4.0] - 2026-12-19
+
+### Added
+
+- `--format html` output: a single self-contained HTML report with no
+  external resources, containing a summary and a findings table, with
+  baseline-suppressed findings in a collapsed section.
+- `--output FILE` to write the report to a file in any output format, for
+  example to save the HTML report as a CI artifact. A file that cannot be
+  written is an error and exits with code 2.
+
+## [0.3.0] - 2026-12-19
+
+### Added
+
+- `--format sarif` output (SARIF 2.1.0), suitable for uploading to GitHub
+  code scanning so findings appear in the repository Security tab.
+- `--write-baseline FILE` to record the current findings as baseline JSON.
+- `--baseline FILE` to suppress findings whose check code and path match a
+  baseline entry, so CI only fails on new problems. The number of
+  suppressed findings is always shown, baseline entries that no longer match
+  any finding are reported as info, and a malformed baseline file exits
+  with code 2.
+
+## [0.2.0] - 2026-12-19
+
+### Added
+
+- `check-scripts <path>` command that statically checks SteamPipe VDF build
+  scripts (a single script file, or a folder containing `app_build*.vdf`)
+  before running SteamCMD, plus a `check --scripts <path>` option that runs
+  the same script checks together with the build-folder checks. Output
+  formats, `--fail-on`, and exit codes match `check`.
+- VDF parsing that preserves duplicate keys (`FileMapping`, `FileExclusion`,
+  and similar), with syntax errors reported instead of silently dropped.
+- `AppID` / `Depots` / `DepotID` consistency checks between the app script
+  and each depot script.
+- `ContentRoot` existence checks; relative paths are resolved from the
+  script folder, and a depot-level `ContentRoot` override is resolved from
+  the app script folder.
+- Error when `SetLive` is `default`; warnings for `Preview` and `Local`
+  builds.
+- `FileMapping` matching, `Recursive`, and `FileExclusion` checks, including
+  mappings that match nothing and files under `ContentRoot` that no depot
+  maps.
+- Final per-depot file-set checks for leftovers that must not ship:
+  `steam_appid.txt`, `*.pdb` debug symbols, secret files, and Unity
+  `*_DoNotShip` folders.
+- `InstallScript` checks (file exists, is included by a mapping, contains a
+  `Run Process` section), `FileProperties` checks, unknown-key (possible
+  typo) warnings, and script file-name convention checks
+  (`app_build_<AppID>` / `depot_build_<DepotID>`).
+- Example SteamPipe scripts under `example/steam-scripts/` (placeholder IDs
+  `1234560` / `1234561`, not real App or Depot IDs).
+
+## [0.1.0] - 2026-12-19
+
+### Added
+
+- `check` command that statically inspects a Steam build folder before upload.
+- Error when `steam_appid.txt` is left in the build.
+- Executable detection, including `--expect-exe` for a required executable name.
+- Steam API library presence (`--require-steam-api`) and architecture match checks.
+- Missing non-system DLL detection from the PE import table of Windows executables.
+- Debug symbol and Unity `*_DoNotShip` /
+  `*_BackUpThisFolder_ButDontShipItWithYourGame` folder detection.
+- Development leftover detection (`.log`, `.dmp`, `.DS_Store`, and similar files).
+- Secret file (`.env`, private key files) and secret-pattern detection in text
+  files, without ever printing matched secret values.
+- Oversized file (`--max-file-mb`), total build size (`--max-total-mb`), and
+  duplicate file (`--duplicates`) checks.
+- Empty file/folder, case-insensitive filename collision, Windows reserved
+  name, executable permission bit, and development/debug build file-name checks.
+- `--assets` artwork size checks for store and library capsules, hero, logo,
+  and screenshots, following Valve's Steamworks documentation sizes current
+  since August 2024.
+- `--ai-disclosure` / `--require-ai-disclosure` checks that an AI disclosure
+  draft (Pre-Generated / Live-Generated) is prepared for Steam's Content Survey.
+- `--config` support and an `init-config` command that writes a config template.
+- `--format text|json|github` output, `--fail-on error|warning|never`
+  severity control, `--ignore` glob patterns, and `--version`.
+- Exit codes: 0 (pass), 1 (findings), 2 (usage or I/O error).
+- Documentation in English, Korean, Japanese, Simplified Chinese, and Spanish.
+- Special-file, empty `.app`, DLL-location, and bounded secret-scan (4 MiB; 512 KiB head/tail) checks.

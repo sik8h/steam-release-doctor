@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "steam-release-doctor"
+version = "1.0.2"
+description = "Pre-flight checks for a Steam release build: shipped steam_appid.txt, missing DLL dependencies, debug and secret files, capsule artwork sizes, the generative-AI disclosure draft, and SteamPipe build scripts (VDF)."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+keywords = ["steam", "steamworks", "gamedev", "release", "lint", "ci"]
+classifiers = [
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Topic :: Games/Entertainment",
+]
+
+[project.scripts]
+steam-release-doctor = "steam_release_doctor:main"
+
+[tool.setuptools]
+py-modules = ["steam_release_doctor"]

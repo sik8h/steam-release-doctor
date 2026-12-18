@@ -1,0 +1,18 @@
+// Example SteamPipe app build script for steam-release-doctor.
+// The AppID 1234560 and DepotID 1234561 below are placeholders, not real
+// App or Depot IDs. Replace them with your own before use, and rename the
+// files to match (app_build_<AppID>.vdf / depot_build_<DepotID>.vdf).
+"AppBuild"
+{
+	"AppID" "1234560"
+	"Desc" "Example build"
+	"Preview" "0"
+	"Local" ""
+	"SetLive" ""
+	"ContentRoot" "../build"
+	"BuildOutput" "../steam-output"
+	"Depots"
+	{
+		"1234561" "depot_build_1234561.vdf"
+	}
+}

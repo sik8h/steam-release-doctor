@@ -1,0 +1,306 @@
+# steam-release-doctor
+
+[English](README.md) · [한국어](README.ko.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Español](README.es.md)
+
+Una CLI de comprobación previa al lanzamiento para builds de Steam. Apúntala
+a la carpeta que estás a punto de subir y revisará de forma estática los
+errores mecánicos que suelen colarse en un depot: un `steam_appid.txt`
+olvidado, DLL que faltan, símbolos de depuración, archivos secretos, tamaños
+de cápsula incorrectos y un borrador de divulgación de IA sin preparar.
+
+Es una herramienta no oficial. No está afiliada a Valve ni cuenta con su
+respaldo.
+
+## Requisitos
+
+- Python 3.9 o posterior
+- Sin dependencias de terceros (solo la biblioteca estándar de Python)
+
+## Instalación y ejecución
+
+Clona el repositorio y ejecútala directamente:
+
+```bash
+python3 steam_release_doctor.py check <build_dir>
+```
+
+O instálala y usa el comando de consola:
+
+```bash
+pip install .
+steam-release-doctor check <build_dir>
+```
+
+## Uso
+
+```text
+steam-release-doctor check <build_dir> [options]
+steam-release-doctor check-scripts <path> [options]
+steam-release-doctor init-config [path]
+steam-release-doctor completion bash|zsh|fish
+steam-release-doctor --version
+```
+
+Opciones de `check`:
+
+| Opción | Significado |
+| --- | --- |
+| `--assets DIR` | Revisa también las imágenes de tienda/biblioteca en `DIR` (tamaños abajo) |
+| `--ai-disclosure FILE` | Comprueba que exista un borrador de divulgación de IA |
+| `--require-ai-disclosure` | Trata la falta del borrador de divulgación de IA como error |
+| `--config FILE` | Lee los ajustes de un archivo de configuración (ver `init-config`) |
+| `--format text\|json\|github\|sarif\|html` | Formato de salida (por defecto `text`) |
+| `--fail-on error\|warning\|never` | Gravedad mínima que hace que el código de salida sea 1 |
+| `--max-file-mb N` | Avisa de archivos individuales mayores que `N` MB |
+| `--max-total-mb N` | Avisa cuando la build completa supera `N` MB |
+| `--expect-exe NAME` | Exige un ejecutable con este nombre |
+| `--require-steam-api` | Exige que esté presente la biblioteca de la API de Steam |
+| `--ignore GLOB` | Ignora las rutas que coincidan con este patrón glob |
+| `--duplicates` | Informa también de archivos duplicados que desperdician espacio del depot |
+| `--scripts PATH` | Revisa también los scripts VDF de SteamPipe en `PATH` (ver abajo) |
+| `--scan-content` | Con `--scripts` (o `check-scripts`): escanea el contenido de los archivos mapeados en busca de patrones secretos (opcional, ver abajo) |
+| `--baseline FILE` | Suprime los hallazgos conocidos registrados en la línea base `FILE` (ver abajo) |
+| `--write-baseline FILE` | Registra los hallazgos actuales como JSON de línea base en `FILE` |
+| `--output FILE` | Escribe el informe en `FILE` en lugar de la salida estándar (ver abajo) |
+
+`init-config [path]` escribe una plantilla de configuración que puedes editar
+y pasar de vuelta con `--config`. Las claves de configuración son `ignore`,
+`expect_exe`, `max_file_mb`, `max_total_mb`, `require_steam_api`, `fail_on`,
+`assets`, `ai_disclosure`, `require_ai_disclosure`, `scripts`,
+`scan_content` y `duplicates`. Las rutas relativas de un archivo de
+configuración se resuelven respecto a la carpeta de ese archivo, y las
+opciones de la línea de comandos tienen prioridad sobre los valores de
+configuración. `check-scripts` también acepta `--config` (se aplican las
+claves `scan_content` y `fail_on`).
+
+`completion bash|zsh|fish` imprime un script de autocompletado del shell en
+la salida estándar, por ejemplo
+`source <(steam-release-doctor completion bash)`.
+
+### Códigos de salida
+
+| Código | Significado |
+| --- | --- |
+| 0 | Sin hallazgos en la gravedad de `--fail-on` o superior |
+| 1 | Hallazgos en la gravedad de `--fail-on` o superior |
+| 2 | Error de uso o de E/S (por ejemplo, la carpeta de build no existe) |
+
+## Qué comprueba
+
+### Carpeta de build
+
+- `steam_appid.txt` olvidado en la build (error). La documentación de Valve
+  indica no distribuir este archivo de desarrollo, porque sobrescribe el
+  App ID que proporciona Steam.
+- Ningún ejecutable encontrado, o falta el ejecutable de `--expect-exe`. Un
+  paquete `.app` vacío no cuenta como ejecutable: necesita un ejecutable en
+  `Contents/MacOS`.
+- Biblioteca de la API de Steam ausente (con `--require-steam-api`) o con una
+  arquitectura que no coincide con la del ejecutable.
+- DLL que no son del sistema importadas por un ejecutable de Windows (tabla
+  de importaciones PE): error si la DLL no está en ninguna parte de la build,
+  y advertencia si solo está en una carpeta distinta de la del ejecutable
+  (problema de la ruta de búsqueda del cargador).
+- Símbolos de depuración y carpetas de Unity `*_DoNotShip` /
+  `*_BackUpThisFolder_ButDontShipItWithYourGame`.
+- Restos de desarrollo como `.log`, `.dmp`, `.DS_Store` y archivos similares.
+- Archivos especiales como FIFO y archivos de dispositivo, que se informan
+  como advertencia y se omiten sin abrirlos.
+- Archivos secretos (`.env`, archivos de clave privada) y patrones con aspecto
+  de secreto en el contenido de los archivos. Los archivos de hasta 4 MiB se
+  escanean sin importar la extensión, excepto los binarios que contienen
+  bytes NUL, que se omiten. En archivos más grandes solo se escanean los
+  primeros y últimos 512 KiB, y ese escaneo parcial se informa como
+  información. Los valores secretos encontrados nunca se imprimen.
+- Archivos individuales demasiado grandes, tamaño total de la build y (con
+  `--duplicates`) archivos duplicados.
+- Archivos vacíos y carpetas vacías.
+- Colisiones de nombres que solo difieren en mayúsculas/minúsculas y nombres
+  reservados de Windows (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`,
+  `LPT1`–`LPT9`).
+- Bit de permiso de ejecución ausente en binarios de Linux/macOS.
+- Nombres de archivo que parecen de builds de desarrollo o depuración.
+
+### Imágenes de tienda y biblioteca (`--assets`)
+
+Los archivos de imagen se identifican por palabras clave en el nombre:
+`header`, `small`, `main`, `vertical`, `library_capsule`,
+`library_header`, `hero`, `logo` y `screenshot`. Los tamaños esperados
+siguen la documentación de Steamworks de Valve (vigentes desde agosto de
+2024; las dimensiones antiguas ya no se aceptan):
+
+| Recurso | Tamaño |
+| --- | --- |
+| Cápsula de encabezado | 920×430 |
+| Cápsula pequeña | 462×174 |
+| Cápsula principal | 1232×706 |
+| Cápsula vertical | 748×896 |
+| Cápsula de biblioteca | 600×900 |
+| Encabezado de biblioteca | 920×430 |
+| Hero de biblioteca | 3840×1240 |
+| Logo de biblioteca | PNG, 1280 px de ancho o 720 px de alto, con transparencia |
+| Capturas de pantalla | Al menos 5, cada una de al menos 1920×1080, 16:9 |
+
+### Divulgación de IA (`--ai-disclosure`)
+
+La encuesta de contenido (Content Survey) de Steam pregunta si tu juego
+contiene contenido de IA Pre-Generated (creado con herramientas de IA durante
+el desarrollo y distribuido con el juego) o Live-Generated (creado por IA
+mientras el juego se ejecuta). Esta herramienta solo comprueba que hayas
+preparado un archivo borrador que lo describa; no envía la encuesta por ti.
+
+### Scripts de build de SteamPipe (`check-scripts`, `--scripts`)
+
+`check-scripts <path>` revisa estáticamente los scripts de build VDF de
+SteamPipe antes de ejecutar SteamCMD. `<path>` es un único archivo de script
+o una carpeta que contiene scripts `app_build*.vdf`. `check --scripts <path>`
+ejecuta las mismas comprobaciones de scripts junto con las de la carpeta de
+build. Los formatos de salida (`--format`), `--fail-on` y el contrato de
+códigos de salida son los mismos que en `check`.
+
+- Los errores de sintaxis VDF y las claves duplicadas (como entradas
+  repetidas de `FileMapping` o `FileExclusion`) se conservan y se revisan,
+  no se descartan en silencio.
+- Coherencia de `AppID`, `Depots` y `DepotID` entre el script de la app y
+  cada script de depot.
+- `ContentRoot` debe existir. Las rutas relativas se resuelven desde la
+  carpeta del script; un `ContentRoot` a nivel de depot también se resuelve
+  desde la carpeta del script de la app.
+- `SetLive` con valor `default` es un error (la rama por defecto no puede
+  ponerse en vivo desde un script). Las builds `Preview` y `Local` producen
+  advertencias.
+- Coincidencias de `FileMapping`, `Recursive` y patrones `FileExclusion`:
+  se informan los mapeos que no coinciden con nada y los archivos bajo
+  `ContentRoot` que ningún depot mapea.
+- El conjunto final de archivos de cada depot se revisa en busca de restos
+  que no deben distribuirse: `steam_appid.txt`, símbolos de depuración
+  `*.pdb`, archivos secretos y carpetas `*_DoNotShip` de Unity. Los restos
+  de desarrollo mapeados (como `.log` y `.DS_Store`) y otros símbolos de
+  depuración (`.ilk`, `.dSYM`, `.debug`) producen advertencias, al igual
+  que un conjunto final de depot sin ningún ejecutable (lo que puede ser
+  correcto para un depot solo de contenido).
+- Con `--scan-content` (opcional, desactivado por defecto), también se
+  escanea el contenido de los archivos mapeados finales en busca de patrones
+  con aspecto de secreto, con las mismas reglas que el escaneo de la carpeta
+  de build: los valores secretos coincidentes nunca se imprimen, y los
+  archivos grandes solo se escanean parcialmente, lo que se informa como
+  información. Funciona con `check-scripts --scan-content` y con
+  `check --scripts <path> --scan-content`.
+- Los archivos `InstallScript` deben existir, estar incluidos por un mapeo y
+  contener una sección `Run Process`. También se informan las entradas
+  `FileProperties`, las claves desconocidas (posibles erratas) y los nombres
+  de script que rompen la convención `app_build_<AppID>` /
+  `depot_build_<DepotID>`.
+
+Los scripts de ejemplo están en `example/steam-scripts/`. Los ID `1234560`
+y `1234561` de allí son marcadores de posición, no App o Depot ID reales;
+sustitúyelos por los tuyos.
+
+## Ejemplo de CI (GitHub Actions)
+
+```yaml
+- name: Check Steam build folder
+  run: |
+    python3 steam_release_doctor.py check build/windows \
+      --assets marketing/steam \
+      --ai-disclosure docs/ai-disclosure.md \
+      --require-ai-disclosure \
+      --format github
+```
+
+Con `--format github`, los hallazgos se emiten como anotaciones de GitHub
+Actions, y el código de salida hace fallar el trabajo cuando los hallazgos
+alcanzan la gravedad de `--fail-on`.
+
+## Línea base y salida SARIF y HTML
+
+Si tu build ya tiene hallazgos conocidos que aún no puedes corregir,
+regístralos una vez como línea base:
+
+```bash
+python3 steam_release_doctor.py check build/windows \
+  --write-baseline baseline.json
+```
+
+Después pasa la línea base en CI para que solo los problemas nuevos hagan
+fallar el trabajo:
+
+```bash
+python3 steam_release_doctor.py check build/windows \
+  --baseline baseline.json --format github
+```
+
+- `--baseline FILE` suprime los hallazgos cuyo código de comprobación y
+  ruta coinciden con una entrada de la línea base. El número de hallazgos
+  suprimidos siempre se muestra; nada se suprime en silencio. Las entradas
+  de la línea base que ya no coinciden con ningún hallazgo se informan como
+  información, para que puedas eliminarlas.
+- Un archivo de línea base mal formado es un error y termina con código 2.
+- `--format sarif` emite SARIF 2.1.0, que puede subirse a GitHub code
+  scanning (por ejemplo con `github/codeql-action/upload-sarif`) para que
+  los hallazgos aparezcan en la pestaña Security del repositorio.
+- `--format html` emite un único informe HTML autónomo, sin recursos
+  externos: un resumen y una tabla de hallazgos, con los hallazgos
+  suprimidos por la línea base en una sección plegada.
+- `--output FILE` escribe el informe en `FILE` en cualquier formato de
+  salida. Si no se puede escribir el archivo, la herramienta termina con
+  código de salida 2.
+
+Por ejemplo, guarda el informe HTML como artefacto de CI:
+
+```yaml
+- name: Save HTML report
+  if: always()
+  run: |
+    python3 steam_release_doctor.py check build/windows \
+      --format html --output steam-report.html
+- uses: actions/upload-artifact@v4
+  if: always()
+  with:
+    name: steam-release-report
+    path: steam-report.html
+```
+
+## Contrato de estabilidad (1.x)
+
+La versión 1.0.0 declara una interfaz estable para la serie 1.x:
+
+- Los nombres de comandos, las opciones, los códigos de salida (0 pasa,
+  1 findings, 2 error de uso/entrada-salida), los códigos de comprobación
+  (`SRDxxx`) y las claves del esquema JSON no cambiarán de forma
+  incompatible dentro de 1.x.
+- Se pueden añadir nuevas comprobaciones y nuevas opciones en versiones
+  menores.
+- Si la severidad de una comprobación existente cambia, el cambio se
+  indicará explícitamente en el CHANGELOG.
+- Rangos de códigos de comprobación: carpeta de build SRD001-SRD043,
+  scripts de SteamPipe SRD100-SRD146 (incluido el código de línea base
+  SRD140).
+
+## Limitaciones
+
+- Solo comprobaciones estáticas: la herramienta nunca ejecuta tu juego.
+- La comprobación de DLL lee la tabla de importaciones PE, así que no ve las
+  bibliotecas cargadas dinámicamente en tiempo de ejecución.
+- El escaneo de patrones secretos en archivos de más de 4 MiB solo cubre los
+  primeros y últimos 512 KiB, así que un secreto oculto en el medio de un
+  archivo grande puede pasar desapercibido.
+- Las comprobaciones de scripts son solo locales: si los depots están
+  registrados en App Admin, incluidos en paquetes, o si existe una rama
+  `SetLive`, no puede verificarse localmente.
+- Aún no verificado en una máquina Windows real.
+- Valve puede cambiar los tamaños de imagen y el texto de la encuesta en
+  cualquier momento. Vuelve a revisar la documentación oficial antes de
+  enviar.
+
+## Documentación oficial
+
+- Resumen de recursos gráficos: https://partner.steamgames.com/doc/store/assets
+- Encuesta de contenido (incluida la divulgación de IA): https://partner.steamgames.com/doc/gettingstarted/contentsurvey
+- Resumen de la API de Steamworks (incluido `steam_appid.txt`): https://partner.steamgames.com/doc/sdk/api
+- Subida a Steam (scripts de SteamPipe): https://partner.steamgames.com/doc/sdk/uploading
+- Scripts de instalación: https://partner.steamgames.com/doc/sdk/installscripts
+
+## Licencia
+
+MIT. Consulta [LICENSE](LICENSE).

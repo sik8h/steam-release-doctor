@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Build and packaging output
+build/
+dist/
+
+# Test and coverage artifacts
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Editor and OS leftovers
+.DS_Store
+Thumbs.db
+*.swp
+*~
+
+# Steam development leftovers (never ship these)
+steam_appid.txt
+*.pdb
+*.dmp
+*.log

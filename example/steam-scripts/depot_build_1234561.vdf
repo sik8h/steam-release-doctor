@@ -1,0 +1,15 @@
+// Example SteamPipe depot build script for steam-release-doctor.
+// The DepotID 1234561 below is a placeholder, not a real Depot ID.
+// Replace it with your own before use.
+"DepotBuild"
+{
+	"DepotID" "1234561"
+	"FileMapping"
+	{
+		"LocalPath" "*"
+		"DepotPath" "."
+		"Recursive" "1"
+	}
+	"FileExclusion" "*.pdb"
+	"FileExclusion" "steam_appid.txt"
+}

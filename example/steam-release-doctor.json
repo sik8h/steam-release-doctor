@@ -1,0 +1,19 @@
+{
+    "ai_disclosure": null,
+    "assets": null,
+    "duplicates": false,
+    "expect_exe": [
+        "YourGame.exe"
+    ],
+    "fail_on": "error",
+    "ignore": [
+        "redist/*",
+        "*.license.txt"
+    ],
+    "max_file_mb": 500,
+    "max_total_mb": 0,
+    "require_ai_disclosure": false,
+    "require_steam_api": true,
+    "scan_content": false,
+    "scripts": null
+}

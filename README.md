@@ -1,0 +1,284 @@
+# steam-release-doctor
+
+[English](README.md) · [한국어](README.ko.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Español](README.es.md)
+
+A pre-release checklist CLI for Steam builds. Point it at the folder you are
+about to upload and it statically checks for the mechanical mistakes that
+commonly slip into a depot: a leftover `steam_appid.txt`, missing DLLs, debug
+symbols, secret files, wrong capsule sizes, and a missing AI disclosure draft.
+
+This is an unofficial tool. It is not affiliated with or endorsed by Valve.
+
+## Requirements
+
+- Python 3.9 or newer
+- No third-party dependencies (Python standard library only)
+
+## Install and run
+
+Clone the repository and run it directly:
+
+```bash
+python3 steam_release_doctor.py check <build_dir>
+```
+
+Or install it and use the console command:
+
+```bash
+pip install .
+steam-release-doctor check <build_dir>
+```
+
+## Usage
+
+```text
+steam-release-doctor check <build_dir> [options]
+steam-release-doctor check-scripts <path> [options]
+steam-release-doctor init-config [path]
+steam-release-doctor completion bash|zsh|fish
+steam-release-doctor --version
+```
+
+`check` options:
+
+| Option | Meaning |
+| --- | --- |
+| `--assets DIR` | Also check store/library artwork in `DIR` (see sizes below) |
+| `--ai-disclosure FILE` | Check that an AI disclosure draft file is prepared |
+| `--require-ai-disclosure` | Treat a missing AI disclosure draft as an error |
+| `--config FILE` | Read settings from a config file (see `init-config`) |
+| `--format text\|json\|github\|sarif\|html` | Output format (default `text`) |
+| `--fail-on error\|warning\|never` | Lowest severity that makes the exit code 1 |
+| `--max-file-mb N` | Warn about individual files larger than `N` MB |
+| `--max-total-mb N` | Warn when the whole build is larger than `N` MB |
+| `--expect-exe NAME` | Require an executable with this name |
+| `--require-steam-api` | Require the Steam API library to be present |
+| `--ignore GLOB` | Ignore paths matching this glob pattern |
+| `--duplicates` | Also report duplicate files wasting depot space |
+| `--scripts PATH` | Also check SteamPipe VDF scripts at `PATH` (see below) |
+| `--scan-content` | With `--scripts` (or `check-scripts`): scan mapped file contents for secret patterns (opt-in, see below) |
+| `--baseline FILE` | Suppress known findings recorded in baseline `FILE` (see below) |
+| `--write-baseline FILE` | Record the current findings as baseline JSON in `FILE` |
+| `--output FILE` | Write the report to `FILE` instead of standard output (see below) |
+
+`init-config [path]` writes a config template you can edit and pass back with
+`--config`. Config keys are `ignore`, `expect_exe`, `max_file_mb`,
+`max_total_mb`, `require_steam_api`, `fail_on`, `assets`, `ai_disclosure`,
+`require_ai_disclosure`, `scripts`, `scan_content`, and `duplicates`.
+Relative paths in a config file are resolved relative to the config file's
+folder, and command-line options override config values. `check-scripts`
+also accepts `--config` (the `scan_content` and `fail_on` keys apply).
+
+`completion bash|zsh|fish` prints a shell completion script to standard
+output, for example `source <(steam-release-doctor completion bash)`.
+
+### Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| 0 | No findings at or above the `--fail-on` severity |
+| 1 | Findings at or above the `--fail-on` severity |
+| 2 | Usage or I/O error (for example, the build folder does not exist) |
+
+## What it checks
+
+### Build folder
+
+- `steam_appid.txt` left in the build (error). Valve's documentation says not
+  to ship this development file; it overrides the App ID Steam provides.
+- No executable found, or the `--expect-exe` executable is missing. An
+  empty `.app` bundle does not count as an executable: it needs an executable
+  under `Contents/MacOS`.
+- Steam API library missing (with `--require-steam-api`), or its architecture
+  does not match the executable.
+- Non-system DLLs imported by a Windows executable (PE import table): an
+  error if the DLL is absent from the build entirely, and a warning if it is
+  present only in a different folder than the executable (loader search-path
+  problem).
+- Debug symbols and Unity `*_DoNotShip` / `*_BackUpThisFolder_ButDontShipItWithYourGame`
+  folders.
+- Development leftovers such as `.log`, `.dmp`, `.DS_Store`, and similar files.
+- Special files such as FIFOs and device files, reported as warnings and
+  skipped without being opened.
+- Secret files (`.env`, private key files) and secret-looking patterns in
+  file contents. Files up to 4 MiB are scanned regardless of extension, except
+  binary files containing NUL bytes, which are skipped. For larger files, only
+  the first and last 512 KiB are scanned, and that partial scan is reported as
+  info. Matched secret values are never printed.
+- Oversized individual files, total build size, and (with `--duplicates`)
+  duplicate files.
+- Empty files and empty folders.
+- Case-insensitive filename collisions and Windows reserved names
+  (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`).
+- Missing executable permission bit on Linux/macOS binaries.
+- File names that look like development or debug builds.
+
+### Store and library artwork (`--assets`)
+
+Artwork files are identified by file-name keywords: `header`, `small`,
+`main`, `vertical`, `library_capsule`, `library_header`, `hero`, `logo`,
+and `screenshot`. Expected sizes follow Valve's Steamworks documentation
+(current since August 2024; older dimensions are no longer accepted):
+
+| Asset | Size |
+| --- | --- |
+| Header capsule | 920×430 |
+| Small capsule | 462×174 |
+| Main capsule | 1232×706 |
+| Vertical capsule | 748×896 |
+| Library capsule | 600×900 |
+| Library header | 920×430 |
+| Library hero | 3840×1240 |
+| Library logo | PNG, 1280 px wide and/or 720 px tall, with transparency |
+| Screenshots | At least 5, each at least 1920×1080, 16:9 |
+
+### AI disclosure (`--ai-disclosure`)
+
+Steam's Content Survey asks whether your game contains Pre-Generated AI
+content (made with AI tools during development and shipped with the game) or
+Live-Generated AI content (created by AI while the game runs). This tool only
+checks that you have prepared a disclosure draft file describing that; it does
+not submit the survey for you.
+
+### SteamPipe build scripts (`check-scripts`, `--scripts`)
+
+`check-scripts <path>` statically checks SteamPipe VDF build scripts before
+you run SteamCMD. `<path>` is either a single script file or a folder
+containing `app_build*.vdf` scripts. `check --scripts <path>` runs the same
+script checks together with the build-folder checks. Output formats
+(`--format`), `--fail-on`, and the exit-code contract are the same as for
+`check`.
+
+- VDF syntax errors, and duplicate keys (such as repeated `FileMapping` or
+  `FileExclusion` entries) are preserved and checked, not silently dropped.
+- `AppID`, `Depots`, and `DepotID` consistency between the app script and
+  each depot script.
+- `ContentRoot` must exist. Relative paths are resolved from the script
+  folder; a depot-level `ContentRoot` override is also resolved from the app
+  script folder.
+- `SetLive` set to `default` is an error (the default branch cannot be set
+  live from a script). `Preview` and `Local` builds produce warnings.
+- `FileMapping` matching, `Recursive`, and `FileExclusion` patterns: mappings
+  that match nothing, and files under `ContentRoot` that no depot maps, are
+  reported.
+- The final file set of each depot is checked for leftovers that must not
+  ship: `steam_appid.txt`, `*.pdb` debug symbols, secret files, and Unity
+  `*_DoNotShip` folders. Mapped development leftovers (such as `.log` and
+  `.DS_Store`) and other debug symbols (`.ilk`, `.dSYM`, `.debug`) produce
+  warnings, as does a final depot set that contains no executable at all
+  (which can still be fine for a content-only depot).
+- With `--scan-content` (opt-in, off by default), the contents of the final
+  mapped files are also scanned for secret-looking patterns, using the same
+  rules as the build-folder scan: matched secret values are never printed,
+  and large files are only partially scanned, which is reported as info.
+  It works with both `check-scripts --scan-content` and
+  `check --scripts <path> --scan-content`.
+- `InstallScript` files must exist, be included by a mapping, and contain a
+  `Run Process` section. `FileProperties` entries and unknown keys (possible
+  typos) are reported, as are script file names that break the
+  `app_build_<AppID>` / `depot_build_<DepotID>` convention.
+
+Example scripts are in `example/steam-scripts/`. The IDs `1234560` and
+`1234561` there are placeholders, not real App or Depot IDs; replace them
+with your own.
+
+## CI example (GitHub Actions)
+
+```yaml
+- name: Check Steam build folder
+  run: |
+    python3 steam_release_doctor.py check build/windows \
+      --assets marketing/steam \
+      --ai-disclosure docs/ai-disclosure.md \
+      --require-ai-disclosure \
+      --format github
+```
+
+With `--format github`, findings are emitted as GitHub Actions annotations,
+and the exit code fails the job when findings reach the `--fail-on` severity.
+
+## Baseline, SARIF, and HTML output
+
+If your build already has known findings you cannot fix yet, record them
+once as a baseline:
+
+```bash
+python3 steam_release_doctor.py check build/windows \
+  --write-baseline baseline.json
+```
+
+Then pass the baseline in CI so only new problems fail the job:
+
+```bash
+python3 steam_release_doctor.py check build/windows \
+  --baseline baseline.json --format github
+```
+
+- `--baseline FILE` suppresses findings whose check code and path match an
+  entry in the baseline. The number of suppressed findings is always shown;
+  nothing is suppressed silently. Baseline entries that no longer match any
+  finding are reported as info, so you can prune them.
+- A malformed baseline file is an error and exits with code 2.
+- `--format sarif` emits SARIF 2.1.0, which can be uploaded to GitHub code
+  scanning (for example with `github/codeql-action/upload-sarif`) so findings
+  appear in the repository Security tab.
+- `--format html` emits a single self-contained HTML report with no external
+  resources: a summary plus a findings table, with baseline-suppressed
+  findings in a collapsed section.
+- `--output FILE` writes the report to `FILE` in any output format. If the
+  file cannot be written, the tool exits with code 2.
+
+For example, save the HTML report as a CI artifact:
+
+```yaml
+- name: Save HTML report
+  if: always()
+  run: |
+    python3 steam_release_doctor.py check build/windows \
+      --format html --output steam-report.html
+- uses: actions/upload-artifact@v4
+  if: always()
+  with:
+    name: steam-release-report
+    path: steam-report.html
+```
+
+## Stability contract (1.x)
+
+Version 1.0.0 declares a stable interface for the 1.x series:
+
+- Command names, options, exit codes (0 pass, 1 findings, 2 usage/IO
+  error), check codes (`SRDxxx`), and JSON schema keys will not change in
+  a breaking way within 1.x.
+- New checks and new options may be added in minor releases.
+- If the severity of an existing check ever changes, the change will be
+  called out explicitly in the CHANGELOG.
+- Check code ranges: build folder SRD001-SRD043, SteamPipe scripts
+  SRD100-SRD146 (including the baseline code SRD140).
+
+## Limitations
+
+- Static checks only: the tool never runs your game.
+- The DLL check reads the PE import table, so libraries loaded dynamically at
+  runtime are not seen.
+- Secret-pattern scanning of files larger than 4 MiB covers only the first and
+  last 512 KiB, so a secret hidden in the middle of a large file may be
+  missed.
+- Script checks are local only: whether depots are registered in App Admin,
+  included in packages, or whether a `SetLive` branch exists cannot be
+  verified locally.
+- Not yet verified on a real Windows machine.
+- Valve can change asset sizes and survey wording at any time. Re-check the
+  official documentation before submitting.
+
+## Official documentation
+
+- Graphical assets overview: https://partner.steamgames.com/doc/store/assets
+- Content Survey (including AI disclosure): https://partner.steamgames.com/doc/gettingstarted/contentsurvey
+- Steamworks API overview (including `steam_appid.txt`): https://partner.steamgames.com/doc/sdk/api
+- Uploading to Steam (SteamPipe scripts): https://partner.steamgames.com/doc/sdk/uploading
+- Install scripts: https://partner.steamgames.com/doc/sdk/installscripts
+
+## License
+
+MIT. See [LICENSE](LICENSE).
