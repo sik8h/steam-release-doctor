@@ -200,6 +200,30 @@ Steam의 콘텐츠 설문(Content Survey)은 게임에 Pre-Generated AI 콘텐�
 `--format github`를 쓰면 발견 사항이 GitHub Actions 주석으로 출력되고,
 발견 사항이 `--fail-on` 심각도에 닿으면 종료 코드로 작업을 실패시킵니다.
 
+저장소에는 같은 검사를 실행하는 복합(composite) GitHub Action도 들어 있습니다.
+
+```yaml
+- name: Check Steam build folder
+  uses: sik8h/steam-release-doctor@main
+  with:
+    build-dir: build/windows
+    assets: marketing/steam
+    ai-disclosure: docs/ai-disclosure.md
+    fail-on: error
+    extra-args: --require-ai-disclosure
+```
+
+Action 입력:
+
+- `build-dir`(필수): 검사할 빌드 폴더 경로.
+- `assets`: 스팀 스토어·라이브러리 아트워크 폴더 경로(선택).
+- `ai-disclosure`: AI 고지 선언 파일 경로(선택).
+- `fail-on`: 검사를 실패시키는 심각도(`error`, `warning`, `never` 중 하나,
+  기본값 `error`).
+- `extra-args`: 검사 명령에 덧붙이는 추가 인자. 공백으로 나뉘고 글로브
+  패턴은 확장되지 않습니다. 직접 통제하는 값만 넣으세요. 공백이 든 인자는
+  여기서 지원하지 않습니다.
+
 ## pre-commit
 
 이 저장소는 빌드 폴더에 `steam-release-doctor check`를 실행하는

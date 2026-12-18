@@ -189,6 +189,29 @@ AI 内容（游戏运行时由 AI 生成的内容）。本工具只检查你是�
 使用 `--format github` 时，发现会以 GitHub Actions 注释形式输出；当发现
 达到 `--fail-on` 严重程度时，退出码会使任务失败。
 
+仓库还附带一个复合（composite）GitHub Action，可运行相同的检查：
+
+```yaml
+- name: Check Steam build folder
+  uses: sik8h/steam-release-doctor@main
+  with:
+    build-dir: build/windows
+    assets: marketing/steam
+    ai-disclosure: docs/ai-disclosure.md
+    fail-on: error
+    extra-args: --require-ai-disclosure
+```
+
+Action 输入：
+
+- `build-dir`（必填）：要检查的构建文件夹路径。
+- `assets`：Steam 商店/库美术资源文件夹路径（可选）。
+- `ai-disclosure`：AI 披露声明文件路径（可选）。
+- `fail-on`：使检查失败的严重程度（`error`、`warning` 或 `never`；
+  默认 `error`）。
+- `extra-args`：追加到检查命令的额外参数，按空白拆分，通配符模式不会
+  展开。只传入你自己控制的值；此处不支持包含空格的参数。
+
 ## pre-commit
 
 本仓库还提供一个 [pre-commit](https://pre-commit.com/) 钩子，可对构建

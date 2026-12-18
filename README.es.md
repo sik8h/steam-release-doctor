@@ -226,6 +226,33 @@ Con `--format github`, los hallazgos se emiten como anotaciones de GitHub
 Actions, y el código de salida hace fallar el trabajo cuando los hallazgos
 alcanzan la gravedad de `--fail-on`.
 
+El repositorio también incluye una GitHub Action compuesta que ejecuta la
+misma comprobación:
+
+```yaml
+- name: Check Steam build folder
+  uses: sik8h/steam-release-doctor@main
+  with:
+    build-dir: build/windows
+    assets: marketing/steam
+    ai-disclosure: docs/ai-disclosure.md
+    fail-on: error
+    extra-args: --require-ai-disclosure
+```
+
+Entradas de la Action:
+
+- `build-dir` (obligatoria): ruta de la carpeta de compilación a comprobar.
+- `assets`: ruta opcional de la carpeta de ilustraciones de la tienda y la
+  biblioteca de Steam.
+- `ai-disclosure`: ruta opcional del archivo de declaración de divulgación
+  de IA.
+- `fail-on`: gravedad que hace fallar la comprobación (`error`, `warning` o
+  `never`; por defecto `error`).
+- `extra-args`: argumentos adicionales que se añaden al comando de
+  comprobación, divididos por espacios y sin expandir patrones glob. Pasa
+  solo valores que controles; los argumentos con espacios no se admiten aquí.
+
 ## pre-commit
 
 Este repositorio también proporciona un hook de

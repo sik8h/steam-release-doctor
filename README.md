@@ -209,6 +209,30 @@ with your own.
 With `--format github`, findings are emitted as GitHub Actions annotations,
 and the exit code fails the job when findings reach the `--fail-on` severity.
 
+The repository also ships a composite GitHub Action that runs the same check:
+
+```yaml
+- name: Check Steam build folder
+  uses: sik8h/steam-release-doctor@main
+  with:
+    build-dir: build/windows
+    assets: marketing/steam
+    ai-disclosure: docs/ai-disclosure.md
+    fail-on: error
+    extra-args: --require-ai-disclosure
+```
+
+Action inputs:
+
+- `build-dir` (required): path to the build folder to check.
+- `assets`: optional path to the Steam store/library artwork folder.
+- `ai-disclosure`: optional path to the AI disclosure declaration file.
+- `fail-on`: severity that fails the check (`error`, `warning`, or `never`;
+  default `error`).
+- `extra-args`: extra arguments appended to the check command, split on
+  whitespace with glob patterns left unexpanded. Only pass values you
+  control; arguments containing spaces are not supported here.
+
 ## pre-commit
 
 This repository also provides a [pre-commit](https://pre-commit.com/) hook

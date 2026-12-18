@@ -21,9 +21,10 @@ inputs:
   extra-args:
     description: >-
       Extra arguments passed to the check command. This is an intentional
-      free-form input: it is split on whitespace and appended as-is, so only
-      pass values you control. Arguments containing spaces are not supported
-      here; use the dedicated inputs for paths.
+      free-form input: it is split on whitespace (glob patterns are not
+      expanded) and appended as-is, so only pass values you control.
+      Arguments containing spaces are not supported here; use the dedicated
+      inputs for paths.
     required: false
     default: ""
 
@@ -49,6 +50,7 @@ runs:
         SRD_EXTRA_ARGS: ${{ inputs.extra-args }}
         SRD_SCRIPT: ${{ github.action_path }}/steam_release_doctor.py
       run: |
+        set -f
         args=(check "$SRD_BUILD_DIR" --format github --fail-on "$SRD_FAIL_ON")
         if [ -n "$SRD_ASSETS" ]; then
           args+=(--assets "$SRD_ASSETS")

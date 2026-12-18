@@ -28,7 +28,7 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-__version__ = "1.2.0"
+__version__ = "1.2.1"
 TOOL = "steam-release-doctor"
 
 MIB = 1024 * 1024
@@ -1467,10 +1467,28 @@ def _asf_packet_fps(fh, data_start, data_end, total_packets,
     Returns None when the estimate would be unreliable (parse
     failure, compressed payloads, too few frames): a missing fps
     must not turn into a false SRD049 warning. The scan is bounded
-    in packets, bytes and presentation-time span.
+    in packets and bytes; when those bounds cannot cover the whole
+    data object, the sampled packets are spread over its full
+    length instead of stopping early, so a variable frame rate
+    that changes later in the trailer cannot bias the estimate
+    toward the opening seconds.
     """
     if not packet_size or packet_size > MIB or video_stream is None:
         return None
+    available_packets = (data_end - data_start) // packet_size
+    if total_packets:
+        available_packets = min(available_packets, total_packets)
+    scan_budget = min(20000, (32 * MIB) // packet_size)
+    if available_packets <= 0 or scan_budget < 2:
+        return None
+    full_coverage = available_packets <= scan_budget
+    if full_coverage:
+        packet_indices = range(available_packets)
+    else:
+        packet_indices = [
+            (index * (available_packets - 1)) // (scan_budget - 1)
+            for index in range(scan_budget)
+        ]
     field_sizes = (0, 1, 2, 4)
 
     def read_field(packet, pos, type_code):
@@ -1482,17 +1500,13 @@ def _asf_packet_fps(fh, data_start, data_end, total_packets,
         return (int.from_bytes(packet[pos:pos + length], "little"),
                 pos + length)
 
-    frames = {}
-    pos = data_start
-    scanned = 0
-    for _ in range(min(total_packets, 20000)):
-        if pos + packet_size > data_end or scanned > 32 * MIB:
-            break
+    frames = []
+    for packet_index in packet_indices:
+        pos = data_start + packet_index * packet_size
         fh.seek(pos)
         packet = fh.read(packet_size)
         if len(packet) < packet_size:
             return None
-        scanned += packet_size
         try:
             cursor = 0
             ec_flags = packet[cursor]
@@ -1556,7 +1570,9 @@ def _asf_packet_fps(fh, data_start, data_end, total_packets,
                     if replicated_len >= 8 and offset == 0:
                         _object_size, pts = struct.unpack_from(
                             "<II", packet, cursor)
-                        frames.setdefault(object_number, pts)
+                        frames.append(
+                            (object_number, pts,
+                             field_sizes[object_type]))
                 cursor += replicated_len
                 if multiple:
                     payload_len, cursor = read_field(
@@ -1568,18 +1584,42 @@ def _asf_packet_fps(fh, data_start, data_end, total_packets,
                 cursor += payload_len
         except (ValueError, struct.error, IndexError):
             return None
-        pos += packet_size
-        if len(frames) >= 2:
-            span = max(frames.values()) - min(frames.values())
-            if span >= 10000:
-                break
+    frames = sorted(set(frames), key=lambda frame: (frame[1], frame[0]))
     if len(frames) < 10:
         return None
-    pts_values = sorted(frames.values())
-    span_ms = pts_values[-1] - pts_values[0]
+    span_ms = frames[-1][1] - frames[0][1]
     if span_ms < 500:
         return None
-    fps = (len(pts_values) - 1) / (span_ms / 1000)
+    if full_coverage:
+        frame_intervals = len(frames) - 1
+    else:
+        # Sampled packets skip frames, so count intervals from the
+        # media object numbers between the first and last sampled
+        # frames. That stays exact for variable frame rates, but
+        # only while the object-number field cannot have wrapped
+        # an unknown number of times between two samples.
+        frame_intervals = 0
+        previous_number, previous_pts, _size = frames[0]
+        for object_number, pts, field_size in frames[1:]:
+            if not field_size:
+                return None
+            delta_pts = pts - previous_pts
+            if delta_pts < 0:
+                return None
+            if field_size < 4:
+                modulus = 1 << (8 * field_size)
+                if delta_pts * 240 >= modulus * 1000:
+                    return None
+                delta = (object_number - previous_number) % modulus
+                if not delta:
+                    return None
+            else:
+                delta = object_number - previous_number
+                if delta <= 0:
+                    return None
+            frame_intervals += delta
+            previous_number, previous_pts = object_number, pts
+    fps = frame_intervals / (span_ms / 1000)
     if not 1 <= fps <= 240:
         return None
     return fps

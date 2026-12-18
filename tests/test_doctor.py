@@ -208,14 +208,20 @@ def _asf_object(guid, payload):
 
 def make_wmv(width=1280, height=720, fps=30, duration=1,
              video_codec=b"WMV2", audio_tag=0x0161,
-             sample_rate=48000, packet_size=32768):
+             sample_rate=48000, packet_size=32768,
+             frame_times_ms=None):
     """Build a minimal ASF/WMV: header objects + data packets.
 
     One packet per video frame; each packet carries a single video
     payload whose replicated data holds the presentation time, so
     the fps estimator sees the same shape as a real encoder file.
+    frame_times_ms overrides the constant frame rate, for
+    variable-frame-rate fixtures.
     """
-    frames = int(fps * duration)
+    if frame_times_ms is None:
+        frame_times_ms = [index * 1000 / fps
+                          for index in range(int(fps * duration))]
+    frames = len(frame_times_ms)
     file_props = _asf_object(
         srd.ASF_FILE_PROPERTIES_GUID,
         b"\x00" * 16
@@ -247,8 +253,8 @@ def make_wmv(width=1280, height=720, fps=30, duration=1,
         + header_body
 
     packets = b""
-    for index in range(frames):
-        pts = 3100 + round(index * 1000 / fps)
+    for index, frame_time in enumerate(frame_times_ms):
+        pts = 3100 + round(frame_time)
         # EC flags 0, single payload, 1-byte replicated/offset/
         # object-number fields (property flags 0x15).
         packet = bytes([0x00, 0x00, 0x15]) \
@@ -940,6 +946,66 @@ class TestAssets(DoctorTestCase):
                         "SRD051", "SRD052"):
             self.assert_code(payload, code_id)
         self.assert_no_code(payload, "SRD046")
+
+    def test_wmv_long_vfr_average_fps(self):
+        self.write_full_set()
+        # 12 s at 15 fps + 12 s at 45 fps averages 30 fps. Stopping
+        # the packet scan after the first 10 s used to report the
+        # opening rate and raise a false SRD049.
+        frame_times = [index * 1000 / 15 for index in range(180)]
+        frame_times += [12000 + index * 1000 / 45
+                        for index in range(540)]
+        self.write_asset("trailer.wmv", make_wmv(
+            duration=24, packet_size=1024,
+            frame_times_ms=frame_times))
+        code, payload = self.check_assets()
+        self.assert_no_code(payload, "SRD049")
+        # The mirror image (30 fps then 10 fps, average 20) must
+        # not slip through on its opening rate either.
+        frame_times = [index * 1000 / 30 for index in range(360)]
+        frame_times += [12000 + index * 1000 / 10
+                        for index in range(120)]
+        self.write_asset("trailer.wmv", make_wmv(
+            duration=24, packet_size=1024,
+            frame_times_ms=frame_times))
+        code, payload = self.check_assets()
+        self.assert_code(payload, "SRD049")
+
+    def test_wmv_fps_sampling_spread_over_whole_file(self):
+        # More packets than the scan budget: samples must come from
+        # the whole data object, not only its opening. A fake file
+        # serves packets on demand so the fixture stays small.
+        packet_size = 1024
+        total_packets = 40000
+
+        class FakePackets:
+            def __init__(self):
+                self.pos = 0
+
+            def seek(self, pos):
+                self.pos = pos
+
+            def read(self, size):
+                index = self.pos // packet_size
+                if index < total_packets // 2:
+                    pts = 3100 + round(index * 1000 / 15)
+                else:
+                    pts = 3100 + round(
+                        (total_packets // 2) * 1000 / 15
+                        + (index - total_packets // 2) * 1000 / 45)
+                packet = bytes([0x00, 0x00, 0x15]) \
+                    + struct.pack("<IH", 0, 33) \
+                    + bytes([0x81, index & 0xFF, 0, 8]) \
+                    + struct.pack("<II", 1000, pts)
+                return packet + b"\x00" * (packet_size - len(packet))
+
+        fps = srd._asf_packet_fps(
+            FakePackets(), 0, total_packets * packet_size,
+            total_packets, packet_size, 1)
+        # Half the frames at 15 fps and half at 45 fps average
+        # 22.5 fps over the whole trailer.
+        self.assertIsNotNone(fps)
+        self.assertAlmostEqual(fps, 22.5, delta=0.1)
 
     def test_wmv_trailer_corrupt_sizes(self):
         self.write_full_set()
@@ -2367,16 +2433,16 @@ class TestContractStability(DoctorTestCase):
     """1.x contract: version, rule codes, completion, JSON, exit codes."""
 
     def test_version_is_1_1_0_everywhere(self):
-        self.assertEqual(srd.__version__, "1.2.0")
+        self.assertEqual(srd.__version__, "1.2.1")
         pyproject = (Path(__file__).resolve().parent.parent
                      / "pyproject.toml").read_text(encoding="utf-8")
-        self.assertIn('version = "1.2.0"', pyproject)
+        self.assertIn('version = "1.2.1"', pyproject)
         with self.assertRaises(SystemExit) as ctx:
             with redirect_stdout(io.StringIO()) as out:
                 srd.main(["--version"])
         self.assertEqual(ctx.exception.code, 0)
         self.assertEqual(out.getvalue().strip(),
-                         "steam-release-doctor 1.2.0")
+                         "steam-release-doctor 1.2.1")
 
     def test_rule_codes_complete_and_described(self):
         expected = ({"SRD%03d" % n for n in range(1, 54)}

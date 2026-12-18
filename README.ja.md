@@ -213,6 +213,31 @@ AI が生成するコンテンツ）が含まれるかを尋ねられます。�
 され、検出が `--fail-on` の重大度に達すると終了コードでジョブを失敗
 させます。
 
+リポジトリには、同じチェックを実行する複合（composite）GitHub Action も
+含まれています。
+
+```yaml
+- name: Check Steam build folder
+  uses: sik8h/steam-release-doctor@main
+  with:
+    build-dir: build/windows
+    assets: marketing/steam
+    ai-disclosure: docs/ai-disclosure.md
+    fail-on: error
+    extra-args: --require-ai-disclosure
+```
+
+Action の入力:
+
+- `build-dir`（必須）: チェックするビルドフォルダのパス。
+- `assets`: Steam ストア／ライブラリのアートワークフォルダのパス（任意）。
+- `ai-disclosure`: AI 開示宣言ファイルのパス（任意）。
+- `fail-on`: チェックを失敗させる重大度（`error`、`warning`、`never` の
+  いずれか。既定値は `error`）。
+- `extra-args`: チェックコマンドに追加する引数。空白で分割され、グロブ
+  パターンは展開されません。自分で管理する値だけを渡してください。空白を
+  含む引数はここではサポートしません。
+
 ## pre-commit
 
 このリポジトリは、ビルドフォルダーに対して
