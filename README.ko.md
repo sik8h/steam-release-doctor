@@ -128,6 +128,15 @@ steam-release-doctor --version
 | 라이브러리 로고 | PNG, 너비 1280px 또는 높이 720px, 투명 배경 |
 | 스크린샷 | 최소 5장, 각각 1920×1080 이상, 16:9 |
 
+같은 폴더의 트레일러(파일명에 `trailer` 포함, 또는 `.mp4`/`.mov`/`.wmv`
+파일)도 검사합니다(SRD044-SRD053). 트레일러 규칙 대부분은 Valve 권장
+사항이라 경고 등급입니다: `.mp4`/`.mov`/`.wmv`가 아닌 컨테이너, 해석할 수
+없는 메타데이터, 1920×1080 초과 해상도, 16:9·4:3 외 화면비, 30/60fps
+계열 외 프레임레이트, 평균 비트레이트 5,000Kbps 미만, H.264/AAC 외
+영상·음성 코덱, 44/44.1/48kHz 외 음성 샘플레이트. 트레일러가 아예
+없으면 정보로, 스크린샷 중복은 경고로 보고합니다. WMV 파일은 매직 바이트
+검사만 하고 메타데이터를 전부 해석하지는 않습니다.
+
 ### AI 고지 (`--ai-disclosure`)
 
 Steam의 콘텐츠 설문(Content Survey)은 게임에 Pre-Generated AI 콘텐츠(개발
@@ -190,6 +199,29 @@ Steam의 콘텐츠 설문(Content Survey)은 게임에 Pre-Generated AI 콘텐�
 `--format github`를 쓰면 발견 사항이 GitHub Actions 주석으로 출력되고,
 발견 사항이 `--fail-on` 심각도에 닿으면 종료 코드로 작업을 실패시킵니다.
 
+## pre-commit
+
+이 저장소는 빌드 폴더에 `steam-release-doctor check`를 실행하는
+[pre-commit](https://pre-commit.com/) 훅도 제공합니다.
+`.pre-commit-config.yaml`에 추가하세요.
+
+```yaml
+repos:
+  - repo: https://github.com/sik8h/steam-release-doctor
+    rev: <commit-or-tag> # pin to a revision that contains the hook
+    hooks:
+      - id: steam-release-doctor
+        args: [build/windows]
+```
+
+훅은 스테이징된 파일명을 받지 않고(`pass_filenames: false`) 커밋할
+때마다 실행되므로(`always_run: true`), 빌드 폴더를 `args`에 지정해야
+합니다. 다른 `check` 옵션도 함께 넣을 수 있습니다. 예를 들면
+`args: [build/windows, --assets, marketing/steam,
+--require-ai-disclosure]`와 같습니다. 발견 사항이 `--fail-on` 심각도에
+닿으면 훅이 커밋을 실패시킵니다(종료 코드 1). 위의 종료 코드를
+참고하세요.
+
 ## 기준선, SARIF, HTML 출력
 
 아직 고칠 수 없는 기존 발견 사항이 빌드에 있다면, 한 번 기준선으로
@@ -245,8 +277,8 @@ python3 steam_release_doctor.py check build/windows \
   바뀌지 않습니다.
 - 새 검사와 새 옵션은 마이너 릴리스에서 추가될 수 있습니다.
 - 기존 검사의 심각도가 바뀌는 경우 CHANGELOG에 명시합니다.
-- 검사 코드 범위: 빌드 폴더 SRD001-SRD043, SteamPipe 스크립트
-  SRD100-SRD146(기준선 코드 SRD140 포함).
+- 검사 코드 범위: 빌드 폴더 SRD001-SRD053, SteamPipe 스크립트
+  SRD100-SRD146(기준선 코드 SRD140 포함), 검사 코드 총 100종.
 
 ## 한계
 

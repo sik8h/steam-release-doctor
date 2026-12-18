@@ -126,6 +126,14 @@ steam-release-doctor --version
 | 库徽标 | PNG，宽 1280px 或高 720px，带透明度 |
 | 截图 | 至少 5 张，每张至少 1920×1080，16:9 |
 
+同一文件夹中的预告片（文件名包含 `trailer`，或 `.mp4`/`.mov`/`.wmv`
+文件）也会被检查（SRD044-SRD053）。预告片规则大多是 Valve 的推荐
+事项，因此为警告级别：容器不是 `.mp4`/`.mov`/`.wmv`、元数据无法解析、
+分辨率超过 1920×1080、宽高比不是 16:9 或 4:3、帧率不在 30/60fps
+系列内、平均比特率低于 5,000 Kbps、视频/音频编解码器不是 H.264/AAC、
+音频采样率不是 44/44.1/48 kHz。完全没有预告片时报告为信息，截图
+重复报告为警告。WMV 文件只做魔数检查，不解析全部元数据。
+
 ### AI 披露（`--ai-disclosure`）
 
 Steam 的内容调查（Content Survey）会询问游戏中是否包含 Pre-Generated
@@ -180,6 +188,28 @@ AI 内容（游戏运行时由 AI 生成的内容）。本工具只检查你是�
 使用 `--format github` 时，发现会以 GitHub Actions 注释形式输出；当发现
 达到 `--fail-on` 严重程度时，退出码会使任务失败。
 
+## pre-commit
+
+本仓库还提供一个 [pre-commit](https://pre-commit.com/) 钩子，可对构建
+文件夹运行 `steam-release-doctor check`。把它添加到
+`.pre-commit-config.yaml`：
+
+```yaml
+repos:
+  - repo: https://github.com/sik8h/steam-release-doctor
+    rev: <commit-or-tag> # pin to a revision that contains the hook
+    hooks:
+      - id: steam-release-doctor
+        args: [build/windows]
+```
+
+该钩子不接收暂存的文件名（`pass_filenames: false`），且在每次提交时
+都会运行（`always_run: true`），因此必须在 `args` 中指定构建文件夹。
+也可以在那里添加其他 `check` 选项，例如
+`args: [build/windows, --assets, marketing/steam,
+--require-ai-disclosure]`。当发现达到 `--fail-on` 严重程度时，钩子会
+使提交失败（退出码 1）；参见上文的退出码。
+
 ## 基线、SARIF 与 HTML 输出
 
 如果构建中已有暂时无法修复的已知发现，先把它们记录为基线：
@@ -232,8 +262,8 @@ python3 steam_release_doctor.py check build/windows \
   更改。
 - 新的检查和新的选项可以在次版本中添加。
 - 如果现有检查的严重程度发生变化，将在 CHANGELOG 中明确说明。
-- 检查代码范围：构建文件夹 SRD001-SRD043，SteamPipe 脚本
-  SRD100-SRD146（包括基线代码 SRD140）。
+- 检查代码范围：构建文件夹 SRD001-SRD053，SteamPipe 脚本
+  SRD100-SRD146（包括基线代码 SRD140），检查代码共 100 种。
 
 ## 限制
 

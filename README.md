@@ -132,6 +132,16 @@ and `screenshot`. Expected sizes follow Valve's Steamworks documentation
 | Library logo | PNG, 1280 px wide and/or 720 px tall, with transparency |
 | Screenshots | At least 5, each at least 1920×1080, 16:9 |
 
+Trailers in the same folder (file names containing `trailer`, or
+`.mp4`/`.mov`/`.wmv` files) are also checked (SRD044-SRD053). Most
+trailer rules are Valve recommendations, so they are warnings: container
+not `.mp4`/`.mov`/`.wmv`, unparseable metadata, resolution above
+1920×1080, aspect ratio other than 16:9 or 4:3, frame rate outside the
+30/60 fps families, average bitrate below 5,000 Kbps, video/audio codecs
+other than H.264/AAC, and audio sample rates other than 44/44.1/48 kHz.
+No trailer at all is reported as info, duplicate screenshots as a
+warning. WMV files only get a magic-byte check, not a full metadata parse.
+
 ### AI disclosure (`--ai-disclosure`)
 
 Steam's Content Survey asks whether your game contains Pre-Generated AI
@@ -197,6 +207,28 @@ with your own.
 With `--format github`, findings are emitted as GitHub Actions annotations,
 and the exit code fails the job when findings reach the `--fail-on` severity.
 
+## pre-commit
+
+This repository also provides a [pre-commit](https://pre-commit.com/) hook
+that runs `steam-release-doctor check` on your build folder. Add it to your
+`.pre-commit-config.yaml`:
+
+```yaml
+repos:
+  - repo: https://github.com/sik8h/steam-release-doctor
+    rev: <commit-or-tag> # pin to a revision that contains the hook
+    hooks:
+      - id: steam-release-doctor
+        args: [build/windows]
+```
+
+The hook does not receive staged filenames (`pass_filenames: false`) and
+runs on every commit (`always_run: true`), so the build folder must be
+given in `args`. Any other `check` options can be added there too, for
+example `args: [build/windows, --assets, marketing/steam,
+--require-ai-disclosure]`. The hook fails the commit when findings reach
+the `--fail-on` severity (exit code 1); see Exit codes above.
+
 ## Baseline, SARIF, and HTML output
 
 If your build already has known findings you cannot fix yet, record them
@@ -253,8 +285,9 @@ Version 1.0.0 declares a stable interface for the 1.x series:
 - New checks and new options may be added in minor releases.
 - If the severity of an existing check ever changes, the change will be
   called out explicitly in the CHANGELOG.
-- Check code ranges: build folder SRD001-SRD043, SteamPipe scripts
-  SRD100-SRD146 (including the baseline code SRD140).
+- Check code ranges: build folder SRD001-SRD053, SteamPipe scripts
+  SRD100-SRD146 (including the baseline code SRD140), 100 check codes
+  in total.
 
 ## Limitations
 

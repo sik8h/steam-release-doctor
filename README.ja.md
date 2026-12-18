@@ -134,6 +134,17 @@ steam-release-doctor --version
 | ライブラリロゴ | PNG、幅 1280px または高さ 720px、透過あり |
 | スクリーンショット | 最低 5 枚、各 1920×1080 以上、16:9 |
 
+同じフォルダーのトレーラー（ファイル名に `trailer` を含むもの、または
+`.mp4`/`.mov`/`.wmv` ファイル）も検査します（SRD044-SRD053）。トレーラー
+の規則の多くは Valve の推奨事項のため警告レベルです:
+`.mp4`/`.mov`/`.wmv` 以外のコンテナ、解析できないメタデータ、
+1920×1080 を超える解像度、16:9・4:3 以外のアスペクト比、30/60fps 系
+以外のフレームレート、平均ビットレート 5,000Kbps 未満、H.264/AAC 以外
+の映像・音声コーデック、44/44.1/48kHz 以外の音声サンプルレート。
+トレーラーがまったくない場合は情報として、スクリーンショットの重複は
+警告として報告します。WMV ファイルはマジックバイトの確認のみで、
+メタデータ全体は解析しません。
+
 ### AI 開示（`--ai-disclosure`）
 
 Steam のコンテンツアンケート（Content Survey）では、ゲームに
@@ -201,6 +212,31 @@ AI が生成するコンテンツ）が含まれるかを尋ねられます。�
 され、検出が `--fail-on` の重大度に達すると終了コードでジョブを失敗
 させます。
 
+## pre-commit
+
+このリポジトリは、ビルドフォルダーに対して
+`steam-release-doctor check` を実行する
+[pre-commit](https://pre-commit.com/) フックも提供します。
+`.pre-commit-config.yaml` に追加してください。
+
+```yaml
+repos:
+  - repo: https://github.com/sik8h/steam-release-doctor
+    rev: <commit-or-tag> # pin to a revision that contains the hook
+    hooks:
+      - id: steam-release-doctor
+        args: [build/windows]
+```
+
+フックはステージされたファイル名を受け取らず
+（`pass_filenames: false`）、コミットのたびに実行される
+（`always_run: true`）ため、ビルドフォルダーは `args` で指定する
+必要があります。他の `check` オプションも追加できます。例えば
+`args: [build/windows, --assets, marketing/steam,
+--require-ai-disclosure]` のように指定します。検出が `--fail-on` の
+重大度に達すると、フックはコミットを失敗させます（終了コード 1）。
+上の終了コードを参照してください。
+
 ## ベースライン、SARIF、HTML 出力
 
 まだ直せない既知の検出がビルドにある場合は、一度ベースラインとして
@@ -258,8 +294,9 @@ python3 steam_release_doctor.py check build/windows \
 - 新しい検査や新しいオプションはマイナーリリースで追加されることが
   あります。
 - 既存の検査の重大度が変わる場合は、CHANGELOG に明記します。
-- 検査コードの範囲: ビルドフォルダー SRD001-SRD043、SteamPipe
-  スクリプト SRD100-SRD146（ベースラインコード SRD140 を含む）。
+- 検査コードの範囲: ビルドフォルダー SRD001-SRD053、SteamPipe
+  スクリプト SRD100-SRD146（ベースラインコード SRD140 を含む）、
+  検査コードは合計 100 種類。
 
 ## 制限事項
 

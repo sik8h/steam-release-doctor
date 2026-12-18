@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "steam-release-doctor"
-version = "1.0.2"
+version = "1.1.0"
 description = "Pre-flight checks for a Steam release build: shipped steam_appid.txt, missing DLL dependencies, debug and secret files, capsule artwork sizes, the generative-AI disclosure draft, and SteamPipe build scripts (VDF)."
 readme = "README.md"
 license = { text = "MIT" }

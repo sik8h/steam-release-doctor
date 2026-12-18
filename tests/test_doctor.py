@@ -137,6 +137,71 @@ def make_webp_vp8(width, height):
     return b"RIFF" + struct.pack("<I", len(body)) + body
 
 
+def _box(box_type, payload):
+    return struct.pack(">I4s", 8 + len(payload), box_type) + payload
+
+
+def make_mp4(width=1920, height=1080, fps=30, duration=10,
+             video_codec=b"avc1", audio_codec=b"mp4a",
+             sample_rate=48000, pad_bytes=0, data_handler=False,
+             audio_object_type=None):
+    """Build a minimal MP4 with mvhd/tkhd/mdhd/hdlr/stsd/stts boxes."""
+    mvhd = _box(b"mvhd", b"\x00\x00\x00\x00"
+                + struct.pack(">IIII", 0, 0, 1000, duration * 1000)
+                + b"\x00" * 80)
+    tkhd_payload = bytearray(92)
+    struct.pack_into(">II", tkhd_payload, 84,
+                     width << 16, height << 16)
+    tkhd = _box(b"tkhd", bytes(tkhd_payload))
+
+    def track(handler, codec, samples, rate=None):
+        mdhd = _box(b"mdhd", b"\x00\x00\x00\x00"
+                    + struct.pack(">IIII", 0, 0, 1000,
+                                  duration * 1000)
+                    + b"\x00" * 4)
+        hdlr = _box(b"hdlr", b"\x00\x00\x00\x00" + b"\x00" * 4
+                    + handler + b"\x00" * 12)
+        entry = bytearray(36)
+        if rate is not None:
+            struct.pack_into(">I", entry, 32, rate << 16)
+            if audio_object_type is not None:
+                # esds box: ES_Descriptor wrapping a
+                # DecoderConfigDescriptor whose first byte is the
+                # objectTypeIndication (0x40 AAC, 0x6B MP3).
+                dec_config = bytes([audio_object_type, 0x15]) \
+                    + b"\x00" * 11
+                es_desc = b"\x00\x02\x00" + b"\x04" \
+                    + bytes([len(dec_config)]) + dec_config
+                esds = _box(b"esds", b"\x00" * 4 + b"\x03"
+                            + bytes([len(es_desc)]) + es_desc)
+                entry += esds
+        struct.pack_into(">I4s", entry, 0, len(entry), codec)
+        stsd = _box(b"stsd", b"\x00\x00\x00\x00"
+                    + struct.pack(">I", 1) + bytes(entry))
+        stts = _box(b"stts", b"\x00\x00\x00\x00"
+                    + struct.pack(">III", 1, samples, 33))
+        stbl = _box(b"stbl", stsd + stts)
+        if data_handler:
+            # QuickTime MOV: minf carries a data handler (dhlr/url )
+            # after the mdia media handler (mhlr/vide|soun).
+            dhlr = _box(b"hdlr", b"\x00\x00\x00\x00" + b"dhlr"
+                        + b"url " + b"\x00" * 12)
+            minf = _box(b"minf", dhlr + stbl)
+        else:
+            minf = _box(b"minf", stbl)
+        mdia = _box(b"mdia", mdhd + hdlr + minf)
+        return _box(b"trak", tkhd + mdia)
+
+    video = track(b"vide", video_codec, fps * duration)
+    audio = track(b"soun", audio_codec, duration * 50,
+                  rate=sample_rate)
+    moov = _box(b"moov", mvhd + video + audio)
+    ftyp = _box(b"ftyp", b"isom" + struct.pack(">I", 512)
+                + b"isomiso2")
+    mdat = _box(b"mdat", b"\x00" * pad_bytes)
+    return ftyp + moov + mdat
+
+
 # ---------------------------------------------------------------------------
 # Test harness
 # ---------------------------------------------------------------------------
@@ -619,7 +684,7 @@ class TestAssets(DoctorTestCase):
                          make_png(1280, 400, color_type=6))
         for i in range(5):
             self.write_asset("screenshot_%d.png" % i,
-                             make_png(1920, 1080))
+                             make_png(1920, 1080) + bytes([i]))
 
     def check_assets(self, *extra):
         return self.check_json("--assets", str(self.assets), *extra)
@@ -684,6 +749,126 @@ class TestAssets(DoctorTestCase):
     def test_corrupt_image(self):
         self.write_full_set()
         self.write_asset("header_capsule.png", b"not an image at all")
+        code, payload = self.check_assets()
+        self.assert_code(payload, "SRD032")
+
+    def test_no_trailer_is_info(self):
+        self.write_full_set()
+        code, payload = self.check_assets()
+        self.assertEqual(code, 0)
+        self.assert_code(payload, "SRD044")
+
+    def test_good_trailer_passes(self):
+        self.write_full_set()
+        # 10 s at >=5,000 Kbps needs >= 6.25 MB of file.
+        self.write_asset("trailer.mp4",
+                         make_mp4(pad_bytes=7 * srd.MIB))
+        code, payload = self.check_assets()
+        self.assertEqual(code, 0, payload)
+        for code_id in ("SRD044", "SRD045", "SRD046", "SRD047",
+                        "SRD048", "SRD049", "SRD050", "SRD051",
+                        "SRD052"):
+            self.assert_no_code(payload, code_id)
+
+    def test_trailer_spec_warnings(self):
+        self.write_full_set()
+        self.write_asset("trailer.mp4", make_mp4(
+            width=2560, height=1080, fps=24,
+            video_codec=b"hvc1", sample_rate=22050))
+        code, payload = self.check_assets()
+        self.assertEqual(code, 0)  # warnings only, fail-on=error
+        for code_id in ("SRD047", "SRD048", "SRD049", "SRD050",
+                        "SRD051", "SRD052"):
+            self.assert_code(payload, code_id)
+        code, payload = self.check_assets("--fail-on", "warning")
+        self.assertEqual(code, 1)
+
+    def test_non_aac_audio_sample_rate_checked(self):
+        self.write_full_set()
+        self.write_asset("trailer.mp4", make_mp4(
+            audio_codec=b"ac-3", sample_rate=22050,
+            pad_bytes=7 * srd.MIB))
+        code, payload = self.check_assets()
+        self.assert_code(payload, "SRD051")  # audio codec not AAC
+        self.assert_code(payload, "SRD052")  # 22,050 Hz still checked
+
+    def test_mov_data_handler_does_not_hide_tracks(self):
+        self.write_full_set()
+        # Real QuickTime MOV files carry a data handler (dhlr/url )
+        # inside minf; it must not overwrite the mdia vide/soun
+        # handler and make the trailer look unparseable.
+        self.write_asset("trailer.mov", make_mp4(
+            pad_bytes=7 * srd.MIB, data_handler=True))
+        code, payload = self.check_assets()
+        self.assertEqual(code, 0, payload)
+        for code_id in ("SRD044", "SRD045", "SRD046", "SRD047",
+                        "SRD048", "SRD049", "SRD050", "SRD051",
+                        "SRD052"):
+            self.assert_no_code(payload, code_id)
+
+    def test_mp3_inside_mp4a_warns(self):
+        self.write_full_set()
+        # MP3 audio hides inside an mp4a sample entry; only the
+        # esds object type (0x6B) gives it away.
+        self.write_asset("trailer.mp4", make_mp4(
+            pad_bytes=7 * srd.MIB, audio_object_type=0x6B))
+        code, payload = self.check_assets()
+        self.assert_code(payload, "SRD051")
+        # AAC object type (0x40) in the same entry stays silent.
+        self.write_asset("trailer.mp4", make_mp4(
+            pad_bytes=7 * srd.MIB, audio_object_type=0x40))
+        code, payload = self.check_assets()
+        self.assert_no_code(payload, "SRD051")
+
+    def test_trailer_thumbnail_image_is_not_a_trailer(self):
+        self.write_full_set()
+        self.write_asset("trailer_thumbnail.jpg",
+                         make_jpeg(1920, 1080))
+        code, payload = self.check_assets()
+        self.assert_no_code(payload, "SRD045")
+        # The thumbnail does not count as the required trailer.
+        self.assert_code(payload, "SRD044")
+        # A trailer-named video in an unsupported container still warns.
+        self.write_asset("trailer.avi", b"RIFF" + b"\x00" * 100)
+        code, payload = self.check_assets()
+        self.assert_code(payload, "SRD045")
+
+    def test_trailer_unsupported_container_and_corrupt(self):
+        self.write_full_set()
+        self.write_asset("trailer.avi", b"RIFF" + b"\x00" * 100)
+        code, payload = self.check_assets()
+        self.assert_code(payload, "SRD045")
+        (self.assets / "trailer.avi").unlink()
+        self.write_asset("trailer.mp4",
+                         b"\xff\xff\xff\xffmoov" + b"\x00" * 64)
+        code, payload = self.check_assets()
+        self.assert_code(payload, "SRD046")
+        self.write_asset("gameplay.mov", make_mp4(
+            pad_bytes=7 * srd.MIB)[:40])  # truncated boxes
+        code, payload = self.check_assets()
+        self.assert_code(payload, "SRD046")
+
+    def test_wmv_trailer_magic(self):
+        self.write_full_set()
+        self.write_asset("trailer.wmv",
+                         srd.ASF_HEADER_GUID + b"\x00" * 64)
+        code, payload = self.check_assets()
+        self.assert_no_code(payload, "SRD046")
+        self.write_asset("trailer.wmv", b"not a wmv file at all")
+        code, payload = self.check_assets()
+        self.assert_code(payload, "SRD046")
+
+    def test_duplicate_screenshot(self):
+        self.write_full_set()
+        same = make_png(1920, 1080) + b"\x07"
+        self.write_asset("screenshot_3.png", same)
+        self.write_asset("screenshot_4.png", same)
+        code, payload = self.check_assets()
+        self.assertEqual(self.codes(payload).count("SRD053"), 1)
+
+    def test_corrupt_screenshot(self):
+        self.write_full_set()
+        self.write_asset("screenshot_0.png", b"broken image bytes")
         code, payload = self.check_assets()
         self.assert_code(payload, "SRD032")
 
@@ -2083,23 +2268,23 @@ class TestScriptsHtmlAndOutput(ScriptTestCase):
 class TestContractStability(DoctorTestCase):
     """1.x contract: version, rule codes, completion, JSON, exit codes."""
 
-    def test_version_is_1_0_2_everywhere(self):
-        self.assertEqual(srd.__version__, "1.0.2")
+    def test_version_is_1_1_0_everywhere(self):
+        self.assertEqual(srd.__version__, "1.1.0")
         pyproject = (Path(__file__).resolve().parent.parent
                      / "pyproject.toml").read_text(encoding="utf-8")
-        self.assertIn('version = "1.0.2"', pyproject)
+        self.assertIn('version = "1.1.0"', pyproject)
         with self.assertRaises(SystemExit) as ctx:
             with redirect_stdout(io.StringIO()) as out:
                 srd.main(["--version"])
         self.assertEqual(ctx.exception.code, 0)
         self.assertEqual(out.getvalue().strip(),
-                         "steam-release-doctor 1.0.2")
+                         "steam-release-doctor 1.1.0")
 
     def test_rule_codes_complete_and_described(self):
-        expected = ({"SRD%03d" % n for n in range(1, 44)}
+        expected = ({"SRD%03d" % n for n in range(1, 54)}
                     | {"SRD%03d" % n for n in range(100, 147)})
         self.assertEqual(set(srd.RULE_DESCRIPTIONS), expected)
-        self.assertEqual(len(srd.RULE_DESCRIPTIONS), 90)
+        self.assertEqual(len(srd.RULE_DESCRIPTIONS), 100)
         for code, text in srd.RULE_DESCRIPTIONS.items():
             self.assertTrue(text.strip(), code)
         source = (Path(__file__).resolve().parent.parent

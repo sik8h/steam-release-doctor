@@ -1,0 +1,7 @@
+- id: steam-release-doctor
+  name: steam-release-doctor
+  description: Check a Steam build folder before release (leftover steam_appid.txt, missing DLLs, debug and secret files, capsule sizes, AI disclosure draft).
+  entry: steam-release-doctor check
+  language: python
+  pass_filenames: false
+  always_run: true

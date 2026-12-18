@@ -28,7 +28,7 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-__version__ = "1.0.2"
+__version__ = "1.1.0"
 TOOL = "steam-release-doctor"
 
 MIB = 1024 * 1024
@@ -1183,6 +1183,346 @@ OLD_ASSET_SIZES = {
     "hero": (1920, 620),
 }
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
+TRAILER_EXTS = {".mp4", ".mov", ".wmv"}
+ASF_HEADER_GUID = bytes.fromhex("3026b2758e66cf11a6d900aa0062ce6c")
+# MPEG objectTypeIndication values that are AAC: MPEG-4 Audio and
+# the MPEG-2 AAC profiles. Anything else inside mp4a (0x69/0x6B
+# MP3, ...) is not AAC.
+AAC_OBJECT_TYPES = {0x40, 0x66, 0x67, 0x68}
+
+
+@dataclass
+class TrailerInfo:
+    duration: object = None       # seconds (float) or None
+    width: object = None
+    height: object = None
+    fps: object = None
+    video_codec: object = None
+    audio_codec: object = None
+    # MPEG objectTypeIndication from the mp4a esds box, if present.
+    # MP3 audio hides inside an mp4a sample entry, so the entry type
+    # alone cannot tell AAC from MP3.
+    audio_object_type: object = None
+    sample_rate: object = None
+
+
+def _mp4_boxes(fh, start, end, depth, state, track, parent=None):
+    """Walk MP4/MOV boxes between start and end, collecting metadata.
+
+    Raises ValueError on any structural inconsistency; box sizes are
+    validated against the enclosing range so corrupt or fuzzed files
+    cannot send the walker out of bounds or into deep recursion.
+    """
+    if depth > 12:
+        raise ValueError("box nesting too deep")
+    pos = start
+    count = 0
+    while pos < end:
+        count += 1
+        if count > 100000:
+            raise ValueError("too many boxes")
+        if end - pos < 8:
+            raise ValueError("truncated box header")
+        fh.seek(pos)
+        header = fh.read(8)
+        if len(header) < 8:
+            raise ValueError("truncated box header")
+        size, box_type = struct.unpack(">I4s", header)
+        header_len = 8
+        if size == 1:
+            raw = fh.read(8)
+            if len(raw) < 8:
+                raise ValueError("truncated largesize")
+            (size,) = struct.unpack(">Q", raw)
+            header_len = 16
+        elif size == 0:
+            size = end - pos
+        if size < header_len or pos + size > end:
+            raise ValueError("box size out of range")
+        payload_start = pos + header_len
+        payload_len = size - header_len
+        containers = {b"moov", b"trak", b"mdia", b"minf", b"stbl",
+                      b"edts", b"dinf", b"udta"}
+        if box_type in containers:
+            if box_type == b"moov":
+                state["saw_moov"] = True
+            child_track = {} if box_type == b"trak" else track
+            if box_type == b"trak":
+                state["tracks"].append(child_track)
+            _mp4_boxes(fh, payload_start, pos + size, depth + 1,
+                       state, child_track, parent=box_type)
+        elif box_type == b"meta":
+            if payload_len < 4:
+                raise ValueError("short meta box")
+            _mp4_boxes(fh, payload_start + 4, pos + size, depth + 1,
+                       state, track, parent=box_type)
+        elif box_type in (b"mvhd", b"tkhd", b"mdhd", b"hdlr",
+                          b"stsd", b"stts"):
+            if payload_len > 16 * MIB:
+                raise ValueError("metadata box too large")
+            fh.seek(payload_start)
+            payload = fh.read(payload_len)
+            if len(payload) < payload_len:
+                raise ValueError("truncated box payload")
+            _mp4_leaf(box_type, payload, state, track, parent)
+        pos += size
+
+
+def _descriptor_length(data, pos, end):
+    """Read an MPEG descriptor expandable length; (length, next) or
+    (None, pos) if malformed."""
+    length = 0
+    for _ in range(4):
+        if pos >= end:
+            return None, pos
+        byte = data[pos]
+        pos += 1
+        length = (length << 7) | (byte & 0x7F)
+        if not byte & 0x80:
+            return length, pos
+    return None, pos
+
+
+def _esds_object_type(entry):
+    """MPEG objectTypeIndication from an mp4a entry's esds box.
+
+    The esds box may sit directly in the sample entry (MP4) or nested
+    inside a wave box (QuickTime MOV), so search the entry bytes and
+    validate the box size and descriptor structure before trusting
+    the value. Returns None when there is no usable esds box.
+    """
+    start = 0
+    while True:
+        idx = entry.find(b"esds", start)
+        if idx < 4:
+            return None
+        (box_size,) = struct.unpack_from(">I", entry, idx - 4)
+        box_end = idx - 4 + box_size
+        if 13 <= box_size and box_end <= len(entry):
+            break
+        start = idx + 4
+    # esds payload: version/flags, then an ES_Descriptor (tag 0x03)
+    # holding a DecoderConfigDescriptor (tag 0x04) whose first byte
+    # is the objectTypeIndication (0x40 = AAC, 0x6B = MP3, ...).
+    pos = idx + 4 + 4
+    if pos >= box_end or entry[pos] != 0x03:
+        return None
+    length, pos = _descriptor_length(entry, pos + 1, box_end)
+    if length is None or pos + length > box_end or length < 3:
+        return None
+    desc_end = pos + length
+    flags = entry[pos + 2]
+    pos += 3
+    if flags & 0x80:        # streamDependenceFlag: dependsOn_ES_ID
+        pos += 2
+    if flags & 0x40:        # URL_Flag: URLlength + URLstring
+        if pos >= desc_end:
+            return None
+        pos += 1 + entry[pos]
+    if flags & 0x20:        # OCRstreamFlag: OCR_ES_Id
+        pos += 2
+    if pos >= desc_end or entry[pos] != 0x04:
+        return None
+    length, pos = _descriptor_length(entry, pos + 1, desc_end)
+    if length is None or length < 1 or pos + length > desc_end:
+        return None
+    return entry[pos]
+
+
+def _mp4_leaf(box_type, payload, state, track, parent=None):
+    if box_type == b"mvhd":
+        if len(payload) < 20:
+            raise ValueError("short mvhd")
+        if payload[0] == 1:
+            if len(payload) < 32:
+                raise ValueError("short mvhd v1")
+            timescale, duration = struct.unpack_from(">IQ", payload, 20)
+        else:
+            timescale, duration = struct.unpack_from(">II", payload, 12)
+        if timescale:
+            state["duration"] = duration / timescale
+    elif box_type == b"tkhd":
+        if len(payload) < 8:
+            raise ValueError("short tkhd")
+        width, height = struct.unpack_from(">II", payload,
+                                           len(payload) - 8)
+        if track is not None:
+            track["width"] = width >> 16
+            track["height"] = height >> 16
+    elif box_type == b"mdhd":
+        if len(payload) < 24:
+            raise ValueError("short mdhd")
+        if payload[0] == 1:
+            if len(payload) < 36:
+                raise ValueError("short mdhd v1")
+            timescale, duration = struct.unpack_from(">IQ", payload, 20)
+        else:
+            timescale, duration = struct.unpack_from(">II", payload, 12)
+        if track is not None and timescale:
+            track["timescale"] = timescale
+            track["duration"] = duration / timescale
+    elif box_type == b"hdlr":
+        if len(payload) < 12:
+            raise ValueError("short hdlr")
+        # Only the hdlr directly inside mdia names the track type
+        # (vide/soun). QuickTime MOV files also carry a data handler
+        # (dhlr/url ) inside minf, which must not overwrite it.
+        if track is not None and parent == b"mdia":
+            track["handler"] = payload[8:12]
+    elif box_type == b"stsd":
+        if len(payload) < 16:
+            raise ValueError("short stsd")
+        (entry_count,) = struct.unpack_from(">I", payload, 4)
+        if entry_count < 1:
+            return
+        entry_size, entry_type = struct.unpack_from(">I4s", payload, 8)
+        if entry_size < 8 or 8 + entry_size > len(payload):
+            raise ValueError("stsd entry out of range")
+        if track is None:
+            return
+        track["codec"] = entry_type.decode("ascii", "replace")
+        if entry_type == b"mp4a":
+            track["audio_object_type"] = _esds_object_type(
+                payload[8:8 + entry_size])
+        # Audio sample entry: sample rate is a 16.16 fixed-point value
+        # 24 bytes into the entry body (after size/type/reserved/etc).
+        # The layout is shared by audio codecs (mp4a, ac-3, ...), so
+        # read it regardless of codec; only the sound track's rate is
+        # used, so a video entry's bytes here are harmless.
+        if entry_size >= 36:
+            (rate,) = struct.unpack_from(">I", payload, 8 + 32)
+            track["sample_rate"] = rate >> 16
+    elif box_type == b"stts":
+        if len(payload) < 8:
+            raise ValueError("short stts")
+        (entry_count,) = struct.unpack_from(">I", payload, 4)
+        if 8 + entry_count * 8 > len(payload):
+            raise ValueError("stts entries out of range")
+        total = 0
+        for i in range(entry_count):
+            (sample_count,) = struct.unpack_from(
+                ">I", payload, 8 + i * 8)
+            total += sample_count
+        if track is not None:
+            track["samples"] = total
+
+
+def trailer_info(path, size):
+    """Parse MP4/MOV metadata; return TrailerInfo or None if corrupt."""
+    if not _is_regular_file(path) or size < 8:
+        return None
+    state = {"tracks": [], "duration": None, "saw_moov": False}
+    try:
+        with open(path, "rb") as fh:
+            _mp4_boxes(fh, 0, size, 0, state, None)
+    except (OSError, ValueError, struct.error):
+        return None
+    if not state["saw_moov"]:
+        return None
+    info = TrailerInfo(duration=state["duration"])
+    for track in state["tracks"]:
+        handler = track.get("handler")
+        if handler == b"vide" or (handler is None
+                                  and track.get("width")):
+            if info.width is None and track.get("width"):
+                info.width = track["width"]
+                info.height = track.get("height")
+                info.video_codec = track.get("codec")
+                samples = track.get("samples")
+                duration = track.get("duration") or info.duration
+                if samples and duration:
+                    info.fps = samples / duration
+        elif handler == b"soun":
+            if info.audio_codec is None:
+                info.audio_codec = track.get("codec")
+                info.audio_object_type = track.get(
+                    "audio_object_type")
+                info.sample_rate = track.get("sample_rate")
+    return info
+
+
+def _check_trailer(report, full, rel, ext, size):
+    if ext not in TRAILER_EXTS:
+        report.add("SRD045", "warning", rel,
+                   "trailer container %s is not one Steam accepts "
+                   "(.mp4, .mov or .wmv)" % (ext or "(no extension)"),
+                   "Export the trailer as .mp4 (H.264 video, AAC "
+                   "audio).")
+        return
+    if ext == ".wmv":
+        try:
+            with open(full, "rb") as fh:
+                magic = fh.read(16)
+        except OSError:
+            magic = b""
+        if magic != ASF_HEADER_GUID:
+            report.add("SRD046", "warning", rel,
+                       "trailer does not start with a WMV/ASF header "
+                       "(corrupt or mislabelled file)",
+                       "Re-export the trailer and check it plays.")
+        return
+    info = trailer_info(full, size)
+    if info is None or not info.width or not info.height:
+        report.add("SRD046", "warning", rel,
+                   "cannot parse trailer metadata (corrupt or "
+                   "unsupported MP4/MOV structure)",
+                   "Re-export as .mp4 (H.264 video, AAC audio) and "
+                   "check it plays.")
+        return
+    if info.width > 1920 or info.height > 1080:
+        report.add("SRD047", "warning", rel,
+                   "trailer is %dx%d, over Steam's 1920x1080 maximum"
+                   % (info.width, info.height),
+                   "Export at 1920x1080 or smaller.")
+    ratio = info.width / info.height
+    if abs(ratio - 16 / 9) > 0.02 and abs(ratio - 4 / 3) > 0.02:
+        report.add("SRD048", "warning", rel,
+                   "trailer aspect ratio %.2f:1 is neither 16:9 "
+                   "(preferred) nor 4:3" % ratio,
+                   "Export at 16:9, e.g. 1920x1080 or 1280x720.")
+    if info.fps is not None and min(abs(info.fps - 30),
+                                    abs(info.fps - 60)) > 0.75:
+        report.add("SRD049", "warning", rel,
+                   "trailer frame rate is about %.2f fps; Steam "
+                   "expects 30/29.97 or 60/59.94" % info.fps,
+                   "Export at 30 or 60 fps.")
+    if info.duration:
+        kbps = size * 8 / info.duration / 1000
+        if kbps < 5000:
+            report.add("SRD050", "warning", rel,
+                       "trailer average bitrate is about %.0f Kbps; "
+                       "Steam recommends 5,000 Kbps or more" % kbps,
+                       "Re-export at a higher bitrate (H.264 around "
+                       "20 Mbps works well).")
+    if info.video_codec and info.video_codec not in ("avc1", "avc3"):
+        report.add("SRD051", "warning", rel,
+                   "trailer video codec is %s; Steam prefers H.264"
+                   % info.video_codec,
+                   "Export video as H.264.")
+    if info.audio_codec and info.audio_codec != "mp4a":
+        report.add("SRD051", "warning", rel,
+                   "trailer audio codec is %s; Steam prefers AAC"
+                   % info.audio_codec,
+                   "Export audio as AAC.")
+    elif (info.audio_codec == "mp4a"
+          and info.audio_object_type is not None
+          and info.audio_object_type not in AAC_OBJECT_TYPES):
+        # MP3 and friends hide inside an mp4a sample entry; the esds
+        # object type is what distinguishes them from AAC. No esds
+        # box means no evidence either way, so stay silent.
+        name = {0x69: "MP3", 0x6B: "MP3"}.get(
+            info.audio_object_type,
+            "MPEG object type 0x%02x" % info.audio_object_type)
+        report.add("SRD051", "warning", rel,
+                   "trailer audio codec is %s inside an mp4a entry; "
+                   "Steam prefers AAC" % name,
+                   "Export audio as AAC.")
+    if info.sample_rate and info.sample_rate not in (44000, 44100,
+                                                     48000):
+        report.add("SRD052", "warning", rel,
+                   "trailer audio sample rate is %d Hz; Steam "
+                   "expects 44.1 or 48 kHz" % info.sample_rate,
+                   "Export audio at 44.1 or 48 kHz stereo.")
 
 
 def classify_asset(filename):
@@ -1212,9 +1552,24 @@ def classify_asset(filename):
     return None
 
 
+def _file_digest(path):
+    if not _is_regular_file(path):
+        return None
+    digest = hashlib.sha256()
+    try:
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                digest.update(chunk)
+    except OSError:
+        return None
+    return digest.hexdigest()
+
+
 def scan_assets(assets_dir, report):
     root = Path(assets_dir)
     found = {slot: [] for slot in list(ASSET_SPECS) + ["logo", "screenshot"]}
+    trailers = []
+    screenshot_hashes = {}
 
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         kept_dirs = []
@@ -1258,6 +1613,16 @@ def scan_assets(assets_dir, report):
                            "folder.")
                 continue
             ext = os.path.splitext(filename.lower())[1]
+            stem = os.path.splitext(
+                filename.lower().replace("-", "_").replace(" ", "_"))[0]
+            # Images named after the trailer (trailer_thumbnail.jpg)
+            # are artwork, not trailer containers.
+            if ext in TRAILER_EXTS or ("trailer" in stem
+                                       and ext not in IMAGE_EXTS):
+                trailers.append(rel)
+                _check_trailer(report, full, rel, ext,
+                               file_stat.st_size)
+                continue
             if ext not in IMAGE_EXTS:
                 continue
             slot = classify_asset(filename)
@@ -1271,6 +1636,19 @@ def scan_assets(assets_dir, report):
                            "it can be checked.")
                 continue
             found[slot].append(rel)
+            if slot == "screenshot":
+                digest = _file_digest(full)
+                if digest is not None:
+                    first = screenshot_hashes.get(digest)
+                    if first is not None:
+                        report.add("SRD053", "warning", rel,
+                                   "screenshot is identical to %s; "
+                                   "Steam review rejects duplicate "
+                                   "screenshots" % first,
+                                   "Replace it with a different "
+                                   "gameplay screenshot.")
+                    else:
+                        screenshot_hashes[digest] = rel
             if size > 5 * MIB:
                 report.add("SRD030", "warning", rel,
                            "asset is %.1f MiB, over Steam's 5 MiB "
@@ -1304,6 +1682,13 @@ def scan_assets(assets_dir, report):
                    "only %d screenshot(s); Steam requires at least 5"
                    % len(found["screenshot"]),
                    "Add gameplay screenshots at 1920x1080 or larger.")
+    if not trailers:
+        report.add("SRD044", "info", "",
+                   "no trailer found in the artwork folder; Steam "
+                   "requires at least one gameplay trailer",
+                   "Add a trailer (.mp4, H.264/AAC, up to "
+                   "1920x1080) to the artwork folder to have it "
+                   "checked.")
 
 
 def _check_asset_size(report, slot, rel, info):
@@ -2752,6 +3137,16 @@ RULE_DESCRIPTIONS = {
     "SRD041": "DLL is not beside the importing binary",
     "SRD042": "Secret scan covered only part of a large file",
     "SRD043": "Special file (FIFO, socket or device) skipped",
+    "SRD044": "No trailer found in the artwork folder",
+    "SRD045": "Trailer container is not MP4, MOV or WMV",
+    "SRD046": "Trailer metadata could not be parsed",
+    "SRD047": "Trailer exceeds 1920x1080",
+    "SRD048": "Trailer aspect ratio is not 16:9 or 4:3",
+    "SRD049": "Trailer frame rate is not 30/60 fps family",
+    "SRD050": "Trailer bitrate is below 5,000 Kbps",
+    "SRD051": "Trailer codec is not H.264 video / AAC audio",
+    "SRD052": "Trailer audio sample rate is not 44.1/48 kHz",
+    "SRD053": "Duplicate screenshot",
     "SRD100": "SteamPipe script could not be parsed",
     "SRD101": "SteamPipe script root key is wrong",
     "SRD102": "AppID is missing or invalid",

@@ -141,6 +141,19 @@ siguen la documentación de Steamworks de Valve (vigentes desde agosto de
 | Logo de biblioteca | PNG, 1280 px de ancho o 720 px de alto, con transparencia |
 | Capturas de pantalla | Al menos 5, cada una de al menos 1920×1080, 16:9 |
 
+Los tráilers de la misma carpeta (nombres de archivo con `trailer`, o
+archivos `.mp4`/`.mov`/`.wmv`) también se comprueban (SRD044-SRD053). La
+mayoría de las reglas de tráilers son recomendaciones de Valve, por lo
+que son advertencias: contenedor distinto de `.mp4`/`.mov`/`.wmv`,
+metadatos no analizables, resolución superior a 1920×1080, relación de
+aspecto distinta de 16:9 o 4:3, velocidad de fotogramas fuera de las
+familias de 30/60 fps, bitrate medio inferior a 5.000 Kbps, códecs de
+vídeo/audio distintos de H.264/AAC y frecuencias de muestreo de audio
+distintas de 44/44,1/48 kHz. La ausencia total de tráiler se informa
+como información y las capturas duplicadas como advertencia. Los
+archivos WMV solo reciben una comprobación de bytes mágicos, no un
+análisis completo de metadatos.
+
 ### Divulgación de IA (`--ai-disclosure`)
 
 La encuesta de contenido (Content Survey) de Steam pregunta si tu juego
@@ -212,6 +225,31 @@ Con `--format github`, los hallazgos se emiten como anotaciones de GitHub
 Actions, y el código de salida hace fallar el trabajo cuando los hallazgos
 alcanzan la gravedad de `--fail-on`.
 
+## pre-commit
+
+Este repositorio también proporciona un hook de
+[pre-commit](https://pre-commit.com/) que ejecuta
+`steam-release-doctor check` sobre tu carpeta de build. Añádelo a tu
+`.pre-commit-config.yaml`:
+
+```yaml
+repos:
+  - repo: https://github.com/sik8h/steam-release-doctor
+    rev: <commit-or-tag> # pin to a revision that contains the hook
+    hooks:
+      - id: steam-release-doctor
+        args: [build/windows]
+```
+
+El hook no recibe los nombres de archivo en staging
+(`pass_filenames: false`) y se ejecuta en cada commit
+(`always_run: true`), así que la carpeta de build debe indicarse en
+`args`. Ahí también puedes añadir otras opciones de `check`, por
+ejemplo `args: [build/windows, --assets, marketing/steam,
+--require-ai-disclosure]`. El hook hace fallar el commit cuando los
+hallazgos alcanzan la gravedad de `--fail-on` (código de salida 1);
+consulta los códigos de salida más arriba.
+
 ## Línea base y salida SARIF y HTML
 
 Si tu build ya tiene hallazgos conocidos que aún no puedes corregir,
@@ -273,9 +311,9 @@ La versión 1.0.0 declara una interfaz estable para la serie 1.x:
   menores.
 - Si la severidad de una comprobación existente cambia, el cambio se
   indicará explícitamente en el CHANGELOG.
-- Rangos de códigos de comprobación: carpeta de build SRD001-SRD043,
+- Rangos de códigos de comprobación: carpeta de build SRD001-SRD053,
   scripts de SteamPipe SRD100-SRD146 (incluido el código de línea base
-  SRD140).
+  SRD140), 100 códigos de comprobación en total.
 
 ## Limitaciones
 
