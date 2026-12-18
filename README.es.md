@@ -151,8 +151,9 @@ familias de 30/60 fps, bitrate medio inferior a 5.000 Kbps, códecs de
 vídeo/audio distintos de H.264/AAC y frecuencias de muestreo de audio
 distintas de 44/44,1/48 kHz. La ausencia total de tráiler se informa
 como información y las capturas duplicadas como advertencia. Los
-archivos WMV solo reciben una comprobación de bytes mágicos, no un
-análisis completo de metadatos.
+archivos WMV/ASF también reciben una comprobación de sus
+especificaciones internas (resolución, relación de aspecto, velocidad
+de fotogramas, bitrate, códecs y frecuencia de muestreo de audio).
 
 ### Divulgación de IA (`--ai-disclosure`)
 

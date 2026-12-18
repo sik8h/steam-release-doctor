@@ -202,6 +202,67 @@ def make_mp4(width=1920, height=1080, fps=30, duration=10,
     return ftyp + moov + mdat
 
 
+def _asf_object(guid, payload):
+    return guid + struct.pack("<Q", 24 + len(payload)) + payload
+
+
+def make_wmv(width=1280, height=720, fps=30, duration=1,
+             video_codec=b"WMV2", audio_tag=0x0161,
+             sample_rate=48000, packet_size=32768):
+    """Build a minimal ASF/WMV: header objects + data packets.
+
+    One packet per video frame; each packet carries a single video
+    payload whose replicated data holds the presentation time, so
+    the fps estimator sees the same shape as a real encoder file.
+    """
+    frames = int(fps * duration)
+    file_props = _asf_object(
+        srd.ASF_FILE_PROPERTIES_GUID,
+        b"\x00" * 16
+        + struct.pack("<QQQQQQ", 0, 0, frames,
+                      int((duration + 3.1) * 10_000_000),
+                      int(duration * 10_000_000), 3100)
+        + struct.pack("<IIII", 2, packet_size, packet_size, 0))
+
+    def stream_props(stream_type, stream_number, type_data):
+        return _asf_object(
+            srd.ASF_STREAM_PROPERTIES_GUID,
+            stream_type + b"\x00" * 16
+            + struct.pack("<QIIHI", 0, len(type_data), 0,
+                          stream_number, 0)
+            + type_data)
+
+    bitmap = struct.pack("<IiiHH", 40, width, height, 1, 24) \
+        + video_codec + b"\x00" * 20
+    video_type = struct.pack("<IIBH", width, height, 2,
+                             len(bitmap)) + bitmap
+    audio_type = struct.pack("<HHIIHHH", audio_tag, 2, sample_rate,
+                             16000, 682, 16, 0)
+    objects = [file_props,
+               stream_props(srd.ASF_VIDEO_MEDIA_GUID, 1, video_type),
+               stream_props(srd.ASF_AUDIO_MEDIA_GUID, 2, audio_type)]
+    header_body = b"".join(objects)
+    header = srd.ASF_HEADER_GUID + struct.pack(
+        "<QIBB", 30 + len(header_body), len(objects), 1, 2) \
+        + header_body
+
+    packets = b""
+    for index in range(frames):
+        pts = 3100 + round(index * 1000 / fps)
+        # EC flags 0, single payload, 1-byte replicated/offset/
+        # object-number fields (property flags 0x15).
+        packet = bytes([0x00, 0x00, 0x15]) \
+            + struct.pack("<IH", 0, round(1000 / fps)) \
+            + bytes([0x81, index & 0xFF, 0, 8]) \
+            + struct.pack("<II", 1000, pts)
+        packet += b"\x00" * (packet_size - len(packet))
+        packets += packet
+    data = _asf_object(srd.ASF_DATA_GUID,
+                       b"\x00" * 16 + struct.pack("<QH", frames, 0x101)
+                       + packets)
+    return header + data
+
+
 # ---------------------------------------------------------------------------
 # Test harness
 # ---------------------------------------------------------------------------
@@ -853,8 +914,45 @@ class TestAssets(DoctorTestCase):
         self.write_asset("trailer.wmv",
                          srd.ASF_HEADER_GUID + b"\x00" * 64)
         code, payload = self.check_assets()
-        self.assert_no_code(payload, "SRD046")
+        self.assert_code(payload, "SRD046")  # header size is invalid
         self.write_asset("trailer.wmv", b"not a wmv file at all")
+        code, payload = self.check_assets()
+        self.assert_code(payload, "SRD046")
+
+    def test_wmv_trailer_internal_checks(self):
+        self.write_full_set()
+        # In-spec WMV: only the codec preference warnings remain,
+        # because WMV/WMA are not H.264/AAC.
+        self.write_asset("trailer.wmv", make_wmv())
+        code, payload = self.check_assets()
+        for code_id in ("SRD044", "SRD045", "SRD046", "SRD047",
+                        "SRD048", "SRD049", "SRD050", "SRD052"):
+            self.assert_no_code(payload, code_id)
+        self.assertEqual(self.codes(payload).count("SRD051"), 2)
+
+    def test_wmv_trailer_spec_warnings(self):
+        self.write_full_set()
+        self.write_asset("trailer.wmv", make_wmv(
+            width=2560, height=1080, fps=24, sample_rate=22050,
+            packet_size=1024))
+        code, payload = self.check_assets()
+        for code_id in ("SRD047", "SRD048", "SRD049", "SRD050",
+                        "SRD051", "SRD052"):
+            self.assert_code(payload, code_id)
+        self.assert_no_code(payload, "SRD046")
+
+    def test_wmv_trailer_corrupt_sizes(self):
+        self.write_full_set()
+        # Object size running past the header must not crash or
+        # read out of bounds; it is a parse warning.
+        broken = bytearray(make_wmv())
+        struct.pack_into("<Q", broken, 30 + 16, 10 ** 12)
+        self.write_asset("trailer.wmv", bytes(broken))
+        code, payload = self.check_assets()
+        self.assert_code(payload, "SRD046")
+        # Random bytes behind a valid header GUID likewise.
+        self.write_asset("trailer.wmv",
+                         srd.ASF_HEADER_GUID + bytes(range(256)) * 4)
         code, payload = self.check_assets()
         self.assert_code(payload, "SRD046")
 
@@ -2269,16 +2367,16 @@ class TestContractStability(DoctorTestCase):
     """1.x contract: version, rule codes, completion, JSON, exit codes."""
 
     def test_version_is_1_1_0_everywhere(self):
-        self.assertEqual(srd.__version__, "1.1.0")
+        self.assertEqual(srd.__version__, "1.2.0")
         pyproject = (Path(__file__).resolve().parent.parent
                      / "pyproject.toml").read_text(encoding="utf-8")
-        self.assertIn('version = "1.1.0"', pyproject)
+        self.assertIn('version = "1.2.0"', pyproject)
         with self.assertRaises(SystemExit) as ctx:
             with redirect_stdout(io.StringIO()) as out:
                 srd.main(["--version"])
         self.assertEqual(ctx.exception.code, 0)
         self.assertEqual(out.getvalue().strip(),
-                         "steam-release-doctor 1.1.0")
+                         "steam-release-doctor 1.2.0")
 
     def test_rule_codes_complete_and_described(self):
         expected = ({"SRD%03d" % n for n in range(1, 54)}

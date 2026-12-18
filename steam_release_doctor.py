@@ -28,7 +28,7 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 TOOL = "steam-release-doctor"
 
 MIB = 1024 * 1024
@@ -1185,6 +1185,25 @@ OLD_ASSET_SIZES = {
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
 TRAILER_EXTS = {".mp4", ".mov", ".wmv"}
 ASF_HEADER_GUID = bytes.fromhex("3026b2758e66cf11a6d900aa0062ce6c")
+# ASF object GUIDs in on-disk (mixed-endian) byte order.
+ASF_DATA_GUID = bytes.fromhex("3626b2758e66cf11a6d900aa0062ce6c")
+ASF_FILE_PROPERTIES_GUID = bytes.fromhex(
+    "a1dcab8c47a9cf118ee400c00c205365")
+ASF_STREAM_PROPERTIES_GUID = bytes.fromhex(
+    "9107dcb7b7a9cf118ee600c00c205365")
+ASF_VIDEO_MEDIA_GUID = bytes.fromhex("c0ef19bc4d5bcf11a8fd00805f5c442b")
+ASF_AUDIO_MEDIA_GUID = bytes.fromhex("409e69f84d5bcf11a8fd00805f5c442b")
+# WAVEFORMATEX format tags seen in ASF audio streams.
+ASF_AUDIO_CODECS = {
+    0x0001: "PCM",
+    0x0055: "MP3",
+    0x00FF: "AAC",
+    0x0160: "WMA1",
+    0x0161: "WMA2",
+    0x0162: "WMA Pro",
+    0x0163: "WMA Lossless",
+    0x2000: "AC-3",
+}
 # MPEG objectTypeIndication values that are AAC: MPEG-4 Audio and
 # the MPEG-2 AAC profiles. Anything else inside mp4a (0x69/0x6B
 # MP3, ...) is not AAC.
@@ -1441,6 +1460,274 @@ def trailer_info(path, size):
     return info
 
 
+def _asf_packet_fps(fh, data_start, data_end, total_packets,
+                    packet_size, video_stream):
+    """Estimate fps from ASF data-packet presentation times.
+
+    Returns None when the estimate would be unreliable (parse
+    failure, compressed payloads, too few frames): a missing fps
+    must not turn into a false SRD049 warning. The scan is bounded
+    in packets, bytes and presentation-time span.
+    """
+    if not packet_size or packet_size > MIB or video_stream is None:
+        return None
+    field_sizes = (0, 1, 2, 4)
+
+    def read_field(packet, pos, type_code):
+        length = field_sizes[type_code]
+        if pos + length > len(packet):
+            raise ValueError("packet field overrun")
+        if not length:
+            return 0, pos
+        return (int.from_bytes(packet[pos:pos + length], "little"),
+                pos + length)
+
+    frames = {}
+    pos = data_start
+    scanned = 0
+    for _ in range(min(total_packets, 20000)):
+        if pos + packet_size > data_end or scanned > 32 * MIB:
+            break
+        fh.seek(pos)
+        packet = fh.read(packet_size)
+        if len(packet) < packet_size:
+            return None
+        scanned += packet_size
+        try:
+            cursor = 0
+            ec_flags = packet[cursor]
+            cursor += 1
+            if ec_flags & 0x80:
+                cursor += ec_flags & 0x0F
+            if cursor + 2 > len(packet):
+                raise ValueError("short packet header")
+            flags = packet[cursor]
+            properties = packet[cursor + 1]
+            cursor += 2
+            packet_len_type = (flags >> 5) & 3
+            padding_type = (flags >> 3) & 3
+            sequence_type = (flags >> 1) & 3
+            multiple = flags & 1
+            replicated_type = properties & 3
+            offset_type = (properties >> 2) & 3
+            object_type = (properties >> 4) & 3
+            declared_len, cursor = read_field(
+                packet, cursor, packet_len_type)
+            if declared_len and declared_len != packet_size:
+                # Variable packet sizes are not scanned; the fps
+                # estimate would rest on a guessed packet walk.
+                return None
+            _sequence, cursor = read_field(
+                packet, cursor, sequence_type)
+            padding, cursor = read_field(packet, cursor, padding_type)
+            if padding >= packet_size or cursor + 6 > len(packet):
+                raise ValueError("bad packet padding/header")
+            cursor += 6  # send time (4) + duration (2)
+            if multiple:
+                if cursor >= len(packet):
+                    raise ValueError("short payload flags")
+                payload_flags = packet[cursor]
+                cursor += 1
+                payload_count = payload_flags & 0x3F
+                payload_len_type = (payload_flags >> 6) & 3
+                if not payload_count:
+                    raise ValueError("zero payloads")
+            else:
+                payload_count = 1
+                payload_len_type = 0
+            for _payload in range(payload_count):
+                if cursor >= len(packet):
+                    raise ValueError("short payload header")
+                stream_number = packet[cursor] & 0x7F
+                cursor += 1
+                object_number, cursor = read_field(
+                    packet, cursor, object_type)
+                offset, cursor = read_field(
+                    packet, cursor, offset_type)
+                replicated_len, cursor = read_field(
+                    packet, cursor, replicated_type)
+                if cursor + replicated_len > len(packet):
+                    raise ValueError("replicated data overrun")
+                if stream_number == video_stream:
+                    if replicated_len == 1:
+                        # Compressed payload: several frames share
+                        # one header, so frame counting under-reads.
+                        return None
+                    if replicated_len >= 8 and offset == 0:
+                        _object_size, pts = struct.unpack_from(
+                            "<II", packet, cursor)
+                        frames.setdefault(object_number, pts)
+                cursor += replicated_len
+                if multiple:
+                    payload_len, cursor = read_field(
+                        packet, cursor, payload_len_type)
+                else:
+                    payload_len = len(packet) - padding - cursor
+                if payload_len < 0 or cursor + payload_len > len(packet):
+                    raise ValueError("payload overrun")
+                cursor += payload_len
+        except (ValueError, struct.error, IndexError):
+            return None
+        pos += packet_size
+        if len(frames) >= 2:
+            span = max(frames.values()) - min(frames.values())
+            if span >= 10000:
+                break
+    if len(frames) < 10:
+        return None
+    pts_values = sorted(frames.values())
+    span_ms = pts_values[-1] - pts_values[0]
+    if span_ms < 500:
+        return None
+    fps = (len(pts_values) - 1) / (span_ms / 1000)
+    if not 1 <= fps <= 240:
+        return None
+    return fps
+
+
+def asf_trailer_info(path, size):
+    """Parse WMV/ASF metadata; return TrailerInfo or None if corrupt.
+
+    Resolution, codecs and sample rate come from the header's
+    Stream Properties objects, duration from File Properties (Send
+    Duration, which excludes preroll), and fps from a bounded scan
+    of data-packet presentation times. Every size field is checked
+    against its enclosing object so fuzzed files cannot send the
+    walker out of bounds.
+    """
+    if not _is_regular_file(path) or size < 30:
+        return None
+    info = TrailerInfo()
+    packet_size = None
+    total_packets = 0
+    video_stream = None
+    try:
+        with open(path, "rb") as fh:
+            header = fh.read(30)
+            if len(header) < 30 or header[:16] != ASF_HEADER_GUID:
+                return None
+            header_size, object_count = struct.unpack_from(
+                "<QI", header, 16)
+            if (header_size < 30 or header_size > size
+                    or object_count > 10000):
+                return None
+            pos = 30
+            seen = 0
+            while pos < header_size:
+                if header_size - pos < 24:
+                    return None
+                fh.seek(pos)
+                object_header = fh.read(24)
+                if len(object_header) < 24:
+                    return None
+                guid = object_header[:16]
+                (object_size,) = struct.unpack_from(
+                    "<Q", object_header, 16)
+                if (object_size < 24
+                        or pos + object_size > header_size):
+                    return None
+                payload_len = object_size - 24
+                if guid == ASF_FILE_PROPERTIES_GUID:
+                    if payload_len < 80:
+                        return None
+                    fh.seek(pos + 24)
+                    payload = fh.read(80)
+                    if len(payload) < 80:
+                        return None
+                    (_file_size, _created, total_packets,
+                     play_duration, send_duration, preroll) = \
+                        struct.unpack_from("<QQQQQQ", payload, 16)
+                    (_flags, min_packet, max_packet,
+                     _max_bitrate) = struct.unpack_from(
+                        "<IIII", payload, 64)
+                    if send_duration:
+                        info.duration = send_duration / 10_000_000
+                    elif play_duration:
+                        duration = (play_duration / 10_000_000
+                                    - preroll / 1000)
+                        if duration > 0:
+                            info.duration = duration
+                    if min_packet and min_packet == max_packet:
+                        packet_size = min_packet
+                elif guid == ASF_STREAM_PROPERTIES_GUID:
+                    if payload_len < 54:
+                        return None
+                    fh.seek(pos + 24)
+                    payload = fh.read(min(payload_len, 64 * 1024))
+                    if len(payload) < 54:
+                        return None
+                    stream_type = payload[:16]
+                    type_len, error_len = struct.unpack_from(
+                        "<II", payload, 40)
+                    (stream_flags,) = struct.unpack_from(
+                        "<H", payload, 48)
+                    if 54 + type_len + error_len > payload_len:
+                        return None
+                    if 54 + type_len > len(payload):
+                        return None
+                    type_data = payload[54:54 + type_len]
+                    if stream_type == ASF_VIDEO_MEDIA_GUID:
+                        if info.width is None:
+                            if type_len < 11 + 20:
+                                return None
+                            width, height = struct.unpack_from(
+                                "<II", type_data, 0)
+                            (format_size,) = struct.unpack_from(
+                                "<H", type_data, 9)
+                            if (format_size < 20
+                                    or 11 + format_size > type_len):
+                                return None
+                            bi_width, bi_height = \
+                                struct.unpack_from(
+                                    "<ii", type_data, 11 + 4)
+                            info.width = width or abs(bi_width)
+                            info.height = height or abs(bi_height)
+                            fourcc = type_data[11 + 16:11 + 20]
+                            info.video_codec = fourcc.decode(
+                                "ascii", "replace").strip("\x00")
+                            video_stream = stream_flags & 0x7F
+                    elif stream_type == ASF_AUDIO_MEDIA_GUID:
+                        if info.audio_codec is None:
+                            if type_len < 14:
+                                return None
+                            (format_tag, _channels,
+                             sample_rate) = struct.unpack_from(
+                                "<HHI", type_data, 0)
+                            info.audio_codec = ASF_AUDIO_CODECS.get(
+                                format_tag,
+                                "WAVE format 0x%04x" % format_tag)
+                            info.sample_rate = sample_rate
+                pos += object_size
+                seen += 1
+            if seen != object_count:
+                return None
+            # The Data Object follows the header; it only feeds the
+            # fps estimate, so its absence is not corruption.
+            if header_size + 50 <= size:
+                fh.seek(header_size)
+                data_header = fh.read(50)
+                if (len(data_header) == 50
+                        and data_header[:16] == ASF_DATA_GUID):
+                    (data_size,) = struct.unpack_from(
+                        "<Q", data_header, 16)
+                    (declared_packets,) = struct.unpack_from(
+                        "<Q", data_header, 40)
+                    if (50 <= data_size
+                            and header_size + data_size <= size):
+                        if not total_packets:
+                            total_packets = declared_packets
+                        info.fps = _asf_packet_fps(
+                            fh, header_size + 50,
+                            header_size + data_size,
+                            total_packets, packet_size,
+                            video_stream)
+    except (OSError, ValueError, struct.error):
+        return None
+    if not info.width or not info.height:
+        return None
+    return info
+
+
 def _check_trailer(report, full, rel, ext, size):
     if ext not in TRAILER_EXTS:
         report.add("SRD045", "warning", rel,
@@ -1450,22 +1737,15 @@ def _check_trailer(report, full, rel, ext, size):
                    "audio).")
         return
     if ext == ".wmv":
-        try:
-            with open(full, "rb") as fh:
-                magic = fh.read(16)
-        except OSError:
-            magic = b""
-        if magic != ASF_HEADER_GUID:
-            report.add("SRD046", "warning", rel,
-                       "trailer does not start with a WMV/ASF header "
-                       "(corrupt or mislabelled file)",
-                       "Re-export the trailer and check it plays.")
-        return
-    info = trailer_info(full, size)
+        info = asf_trailer_info(full, size)
+        structure = "WMV/ASF"
+    else:
+        info = trailer_info(full, size)
+        structure = "MP4/MOV"
     if info is None or not info.width or not info.height:
         report.add("SRD046", "warning", rel,
                    "cannot parse trailer metadata (corrupt or "
-                   "unsupported MP4/MOV structure)",
+                   "unsupported %s structure)" % structure,
                    "Re-export as .mp4 (H.264 video, AAC audio) and "
                    "check it plays.")
         return
@@ -1494,12 +1774,13 @@ def _check_trailer(report, full, rel, ext, size):
                        "Steam recommends 5,000 Kbps or more" % kbps,
                        "Re-export at a higher bitrate (H.264 around "
                        "20 Mbps works well).")
-    if info.video_codec and info.video_codec not in ("avc1", "avc3"):
+    if info.video_codec and info.video_codec.lower() not in (
+            "avc1", "avc3", "h264"):
         report.add("SRD051", "warning", rel,
                    "trailer video codec is %s; Steam prefers H.264"
                    % info.video_codec,
                    "Export video as H.264.")
-    if info.audio_codec and info.audio_codec != "mp4a":
+    if info.audio_codec and info.audio_codec not in ("mp4a", "AAC"):
         report.add("SRD051", "warning", rel,
                    "trailer audio codec is %s; Steam prefers AAC"
                    % info.audio_codec,

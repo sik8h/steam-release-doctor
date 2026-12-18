@@ -140,7 +140,9 @@ not `.mp4`/`.mov`/`.wmv`, unparseable metadata, resolution above
 30/60 fps families, average bitrate below 5,000 Kbps, video/audio codecs
 other than H.264/AAC, and audio sample rates other than 44/44.1/48 kHz.
 No trailer at all is reported as info, duplicate screenshots as a
-warning. WMV files only get a magic-byte check, not a full metadata parse.
+warning. WMV/ASF files also get their internal specifications checked
+(resolution, aspect ratio, frame rate, bitrate, codecs, and audio
+sample rate).
 
 ### AI disclosure (`--ai-disclosure`)
 
