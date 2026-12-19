@@ -1,6 +1,9 @@
 name: steam-release-doctor
 description: Check a Steam release build folder before shipping.
 author: sik8h
+branding:
+  icon: check-circle
+  color: blue
 
 inputs:
   build-dir:

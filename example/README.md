@@ -50,6 +50,19 @@ python3 steam_release_doctor.py check path/to/your/build \
 # Machine-readable output for CI
 python3 steam_release_doctor.py check path/to/your/build --format json
 python3 steam_release_doctor.py check path/to/your/build --format github
+python3 steam_release_doctor.py check path/to/your/build --format sarif \
+  --output report.sarif
+
+# HTML report with an artwork preview contact sheet
+python3 steam_release_doctor.py check path/to/your/build \
+  --assets path/to/your/steam-assets \
+  --format html --output report.html
+
+# Record current findings as a baseline, then suppress them next run
+python3 steam_release_doctor.py check path/to/your/build \
+  --write-baseline baseline.json
+python3 steam_release_doctor.py check path/to/your/build \
+  --baseline baseline.json
 
 # Generate a fresh configuration file instead of copying this one
 python3 steam_release_doctor.py init-config
@@ -65,18 +78,26 @@ python3 steam_release_doctor.py check-scripts example/steam-scripts
 
 Asset files in the `--assets` folder are identified by file-name
 keywords (`header`, `small`, `main`, `vertical`, `library_capsule`,
-`library_header`, `hero`, `logo`, `screenshot`, `trailer`) and checked
+`library_header`, `hero`, `logo`, `screenshot`, `trailer`,
+`description`) and checked
 against the current Steam sizes: header 920x430, small 462x174, main
 1232x706, vertical 748x896, library capsule 600x900, library header
 920x430, hero 3840x1240, logo PNG 1280 wide or 720 tall with
 transparency, and at least 5 screenshots at 1920x1080 or larger in
 16:9. Trailer files (`.mp4`, `.mov`, `.wmv`) are also checked
 (SRD044-SRD053): container, resolution up to 1920x1080, aspect ratio,
-frame rate, bitrate, codecs, and audio sample rate.
+frame rate, bitrate, codecs, and audio sample rate. Description
+assets (files with the `description` keyword or in a `description/`
+subfolder) are checked too (SRD054-SRD060): supported formats
+(PNG/JPG/GIF/WEBP/MP4/WEBM), recommended width 1170px up to 4096px,
+individual image size under 5MB, animation length at most 12 seconds,
+and combined screenshot+GIF size under 15MB.
 
 Exit codes: `0` = pass, `1` = findings at or above the `--fail-on`
 level, `2` = usage or I/O error.
 
-Note: the example AI disclosure still contains `TODO` placeholders, so
-checking it as-is is expected to report findings. That is the point —
-the checker flags an unfinished disclosure before you submit.
+Note: the example AI disclosure still contains `TODO` placeholders and
+keeps all three mutually exclusive sections, so checking it as-is is
+expected to report SRD035 (TODO placeholders remain) and SRD036
+(contradictory or insufficient declaration). That is the point — the
+checker flags an unfinished disclosure before you submit.

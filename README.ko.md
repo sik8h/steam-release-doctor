@@ -101,6 +101,10 @@ steam-release-doctor --version
   (로더 탐색 경로 문제)입니다.
 - 디버그 심볼과 Unity의 `*_DoNotShip` /
   `*_BackUpThisFolder_ButDontShipItWithYourGame` 폴더.
+- 동봉됐거나 가져오는(import) `MSVCP*D.dll`, `VCRUNTIME*D.dll`,
+  `ucrtbased.dll` 같은 디버그 CRT DLL(SRD061, 경고), 짝이 맞지 않는
+  Unity `<name>.exe` / `<name>_Data`(SRD062, 경고), macOS가 더 이상
+  실행하지 않는 32비트 전용 Mach-O 바이너리(SRD063, 오류).
 - `.log`, `.dmp`, `.DS_Store` 같은 개발 잔재 파일.
 - FIFO·장치 파일 같은 특수 파일은 열지 않고 경고로 보고한 뒤 건너뜁니다.
 - 비밀 파일(`.env`, 개인 키 파일)과 파일 내용 안의 비밀 패턴. 4MiB 이하
@@ -149,6 +153,11 @@ steam-release-doctor --version
 권장 가로 1170px 미만 또는 4096px 초과, 개별 이미지 5MB 이상, 12초를
 넘는 애니메이션, 스크린샷과 설명란 GIF 합계 15MB 이상, 해석할 수 없는
 파일. 설명란 자산이 없으면 이 검사는 건너뜁니다.
+
+같은 폴더의 선택 자산은 있을 때만 검사하므로, 없어도 오류가 아닙니다:
+Page Background 1438×810, Bundle Header 707×232, App Icon 184×184 JPG,
+Event Cover 800×450, Event Header 1920×622. 있는데 규격이 틀리면
+오류(SRD026)이고, JPG가 아닌 App Icon은 경고(SRD032)입니다.
 
 ### AI 고지 (`--ai-disclosure`)
 
@@ -287,7 +296,14 @@ python3 steam_release_doctor.py check build/windows \
 - `--format html`은 외부 자원이 없는 단일 HTML 보고서를 출력합니다.
   요약과 발견 사항 표를 담고, 기준선으로 억제된 항목은 접힌 섹션에
   표시합니다. 긴 경로는 표 안에서 줄바꿈되며, 스크린리더를 위한 열
-  범위(scope)와 표 설명(caption)도 포함합니다.
+  범위(scope)와 표 설명(caption)도 포함합니다. `--assets`를 함께 쓰면
+  캡슐 미리보기 컨택트시트도 들어갑니다. 자산 슬롯마다 실제 이미지를
+  삽입한 카드에 파일명, 실제/요구 규격, 형식, 용량, 상태를 표시하고,
+  누락 슬롯은 빈 자리로 보여 줍니다. 스몰 캡슐은 Steam이 자동 생성하는
+  184×69·120×45 크기로도 표시하고, 로고는 투명 체커보드 위에 올립니다.
+  PNG/JPG만 파일당 5MiB·전체 20MiB까지 삽입하며(스크린샷 최대 10장),
+  생략한 자산은 사유를 표시합니다. 보고서에 원본 아트워크가 포함되므로
+  공유할 때 주의하세요.
 - `--output FILE`은 어떤 출력 형식이든 보고서를 `FILE`에 기록합니다.
   파일에 쓸 수 없으면 종료 코드 2로 끝납니다.
 
@@ -315,8 +331,8 @@ python3 steam_release_doctor.py check build/windows \
   바뀌지 않습니다.
 - 새 검사와 새 옵션은 마이너 릴리스에서 추가될 수 있습니다.
 - 기존 검사의 심각도가 바뀌는 경우 CHANGELOG에 명시합니다.
-- 검사 코드 범위: 빌드 폴더 SRD001-SRD060, SteamPipe 스크립트
-  SRD100-SRD147(기준선 코드 SRD140 포함), 검사 코드 총 108종.
+- 검사 코드 범위: 빌드 폴더 SRD001-SRD063, SteamPipe 스크립트
+  SRD100-SRD147(기준선 코드 SRD140 포함), 검사 코드 총 111종.
   `[$WIN32]` 같은 플랫폼 조건은 로컬에서 평가할 수 없어, 조건부
   항목은 SRD147 info로 보고하고 무조건 적용되는 것으로 취급하지
   않습니다.

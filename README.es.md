@@ -108,6 +108,11 @@ de archivos.
   (problema de la ruta de búsqueda del cargador).
 - Símbolos de depuración y carpetas de Unity `*_DoNotShip` /
   `*_BackUpThisFolder_ButDontShipItWithYourGame`.
+- DLL CRT de depuración como `MSVCP*D.dll`, `VCRUNTIME*D.dll` y
+  `ucrtbased.dll`, ya vengan incluidas o importadas (SRD061,
+  advertencia); pares Unity `<name>.exe` / `<name>_Data` que no
+  coinciden (SRD062, advertencia); y binarios Mach-O solo de 32 bits,
+  que macOS ya no ejecuta (SRD063, error).
 - Restos de desarrollo como `.log`, `.dmp`, `.DS_Store` y archivos similares.
 - Archivos especiales como FIFO y archivos de dispositivo, que se informan
   como advertencia y se omiten sin abrirlos.
@@ -169,6 +174,13 @@ una imagen individual de 5 MB o más, una animación de más de 12 segundos,
 capturas de pantalla más GIF de descripción que suman 15 MB o más, y
 archivos no analizables. Si no hay recursos de descripción, estas
 comprobaciones se omiten.
+
+Los recursos opcionales de la misma carpeta solo se comprueban si están
+presentes, así que su ausencia no es un error: Page Background
+1438×810, Bundle Header 707×232, App Icon 184×184 JPG, Event Cover
+800×450 y Event Header 1920×622. Si un archivo presente tiene un
+tamaño incorrecto es un error (SRD026); un App Icon que no sea JPG es
+una advertencia (SRD032).
 
 ### Divulgación de IA (`--ai-disclosure`)
 
@@ -324,7 +336,16 @@ python3 steam_release_doctor.py check build/windows \
   externos: un resumen y una tabla de hallazgos, con los hallazgos
   suprimidos por la línea base en una sección plegada. Las rutas largas se
   ajustan dentro de la tabla, que incluye alcances de columna y un título
-  para lectores de pantalla.
+  para lectores de pantalla. Con `--assets` también incluye una hoja
+  de contacto de vista previa de cápsulas: una tarjeta por ranura de
+  recurso con la imagen real incrustada, el nombre de archivo, el
+  tamaño real y el requerido, el formato, el peso y el estado; las
+  ranuras ausentes muestran un marcador vacío, la cápsula pequeña se
+  muestra también en los tamaños 184×69 y 120×45 que Steam genera, y
+  el logo va sobre un tablero de transparencia. Solo se incrustan
+  imágenes PNG/JPG, hasta 5 MiB por archivo y 20 MiB en total (máximo
+  10 capturas), con el motivo de cada omisión. El informe contiene por
+  tanto tu arte original; tenlo en cuenta al compartirlo.
 - `--output FILE` escribe el informe en `FILE` en cualquier formato de
   salida. Si no se puede escribir el archivo, la herramienta termina con
   código de salida 2.
@@ -356,9 +377,9 @@ La versión 1.0.0 declara una interfaz estable para la serie 1.x:
   menores.
 - Si la severidad de una comprobación existente cambia, el cambio se
   indicará explícitamente en el CHANGELOG.
-- Rangos de códigos de comprobación: carpeta de build SRD001-SRD060,
+- Rangos de códigos de comprobación: carpeta de build SRD001-SRD063,
   scripts de SteamPipe SRD100-SRD147 (incluido el código de línea base
-  SRD140), 108 códigos de comprobación en total. Las condiciones de
+  SRD140), 111 códigos de comprobación en total. Las condiciones de
   plataforma como `[$WIN32]` no se pueden evaluar localmente, así que
   las entradas condicionales se informan como SRD147 info y no se
   tratan como incondicionales.

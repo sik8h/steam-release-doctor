@@ -96,6 +96,19 @@ def make_macho(cpu_type=0x01000007):
     return struct.pack("<IIII", 0xFEEDFACF, cpu_type, 3, 2) + b"\x00" * 16
 
 
+def make_macho32(cpu_type=7):
+    # MH_MAGIC (32-bit), little-endian fields.
+    return struct.pack("<IIII", 0xFEEDFACE, cpu_type, 3, 2) + b"\x00" * 16
+
+
+def make_fat_macho(cpu_types):
+    # FAT_MAGIC header (big-endian fields) + one fat_arch per slice.
+    out = struct.pack(">II", 0xCAFEBABE, len(cpu_types))
+    for cpu_type in cpu_types:
+        out += struct.pack(">IIIII", cpu_type, 3, 0, 0, 0)
+    return out + b"\x00" * 16
+
+
 def _png_chunk(chunk_type, payload):
     chunk = struct.pack(">I", len(payload)) + chunk_type + payload
     chunk += struct.pack(">I", zlib.crc32(chunk_type + payload) & 0xFFFFFFFF)
@@ -861,6 +874,111 @@ class TestBuildChecks(DoctorTestCase):
         self.assert_code(payload, "SRD002")
         self.assert_code(payload, "SRD008")
 
+    def test_debug_crt_dll_shipped_warns(self):
+        for name in ("msvcp140d.dll", "vcruntime140_1d.dll",
+                     "ucrtbased.dll"):
+            self.write(name, make_pe())
+        code, payload = self.check_json()
+        self.assertEqual(code, 0)  # warning only
+        self.assertEqual(self.codes(payload).count("SRD061"), 3)
+        code, _ = self.check_json("--fail-on", "warning")
+        self.assertEqual(code, 1)
+
+    def test_release_crt_dlls_do_not_warn(self):
+        self.write("game.exe", make_pe(imports=[
+            "MSVCP140.dll", "VCRUNTIME140.dll", "ucrtbase.dll"]))
+        for name in ("msvcp140.dll", "vcruntime140.dll",
+                     "ucrtbase.dll"):
+            self.write(name, make_pe())
+        code, payload = self.check_json()
+        self.assertEqual(code, 0, payload)
+        self.assert_no_code(payload, "SRD061")
+        self.assert_no_code(payload, "SRD006")
+
+    def test_debug_crt_import_not_shipped_warns(self):
+        self.write("game.exe", make_pe(
+            imports=["MSVCP140D.dll", "VCRUNTIME140D.dll"],
+            delay_imports=["ucrtbased.dll"]))
+        code, payload = self.check_json()
+        self.assertEqual(code, 0)  # warning, not missing-DLL error
+        self.assertEqual(self.codes(payload).count("SRD061"), 3)
+        self.assert_no_code(payload, "SRD006")
+        self.assert_no_code(payload, "SRD007")
+
+    def test_debug_crt_import_and_shipped_reported_once(self):
+        self.write("game.exe", make_pe(imports=["MSVCP140D.dll"]))
+        self.write("msvcp140d.dll", make_pe())
+        code, payload = self.check_json()
+        self.assertEqual(self.codes(payload).count("SRD061"), 1)
+
+    def test_unity_data_pair_ok(self):
+        self.write("UnityPlayer.dll", make_pe())
+        self.write("game_Data/level0", b"x")
+        code, payload = self.check_json()
+        self.assertEqual(code, 0, payload)
+        self.assert_no_code(payload, "SRD062")
+
+    def test_unity_data_folder_without_matching_exe_warns(self):
+        self.write("Other_Data/level0", b"x")
+        code, payload = self.check_json()
+        self.assertEqual(code, 0)  # warning only
+        self.assertEqual(self.codes(payload).count("SRD062"), 1)
+        finding = [f for f in payload["findings"]
+                   if f["code"] == "SRD062"][0]
+        self.assertEqual(finding["path"], "Other_Data")
+
+    def test_unity_runtime_without_data_folder_warns(self):
+        self.write("UnityPlayer.dll", make_pe())
+        self.write("GameAssembly.dll", make_pe())
+        code, payload = self.check_json()
+        self.assertEqual(code, 0)  # warning only
+        self.assertEqual(self.codes(payload).count("SRD062"), 1)
+
+    def test_non_unity_exe_without_data_folder_is_quiet(self):
+        code, payload = self.check_json()
+        self.assertEqual(code, 0, payload)
+        self.assert_no_code(payload, "SRD062")
+
+    def test_macho32_executable_is_error(self):
+        (self.build / "game.exe").unlink()
+        exe = self.write("game", make_macho32())
+        exe.chmod(0o755)
+        code, payload = self.check_json()
+        self.assertEqual(code, 1)
+        self.assert_code(payload, "SRD063")
+        self.assert_no_code(payload, "SRD002")
+
+    def test_macho32_dylib_is_error(self):
+        self.write("libfoo.dylib", make_macho32())
+        code, payload = self.check_json()
+        self.assertEqual(code, 1)
+        self.assert_code(payload, "SRD063")
+
+    def test_fat_macho_with_64bit_slice_is_quiet(self):
+        (self.build / "game.exe").unlink()
+        exe = self.write("game", make_fat_macho([7, 0x01000007]))
+        exe.chmod(0o755)
+        code, payload = self.check_json()
+        self.assert_no_code(payload, "SRD063")
+        self.assert_no_code(payload, "SRD002")
+
+    def test_fat_macho_32bit_only_is_error(self):
+        (self.build / "game.exe").unlink()
+        exe = self.write("game", make_fat_macho([7, 12]))
+        exe.chmod(0o755)
+        code, payload = self.check_json()
+        self.assertEqual(code, 1)
+        self.assert_code(payload, "SRD063")
+
+    def test_app_bundle_macho32_is_error(self):
+        (self.build / "game.exe").unlink()
+        exe = self.write("Game.app/Contents/MacOS/Game",
+                         make_macho32())
+        exe.chmod(0o755)
+        code, payload = self.check_json()
+        self.assertEqual(code, 1)
+        self.assert_code(payload, "SRD063")
+
     def test_debug_symbols_and_donotship(self):
         self.write("game.pdb", b"symbols")
         self.write("Game_BurstDebugInformation_DoNotShip/x.txt", "x")
@@ -1047,10 +1165,21 @@ class TestBuildChecks(DoctorTestCase):
             kinds, _assignment = srd._secret_candidates(
                 sample.encode("ascii"))
             self.assertIn(kind, kinds, sample)
-        # The other GitHub prefix is covered by the same keyword.
+        # The other GitHub prefixes are covered too.
+        for prefix in ("gho_", "ghu_", "ghs_", "ghr_", "github_pat_"):
+            kinds, _assignment = srd._secret_candidates(
+                (prefix + "A" * 20).encode("ascii"))
+            self.assertIn("GitHub token", kinds, prefix)
+        # Ordinary words containing "gh" must not select the GitHub
+        # regex: that false candidate used to decode and scan
+        # nearly every text file on a large build.
         kinds, _assignment = srd._secret_candidates(
-            ("github_pat_" + "A" * 20).encode("ascii"))
-        self.assertIn("GitHub token", kinds)
+            b"through the night the light was bright enough")
+        self.assertNotIn("GitHub token", kinds)
+        # The restricted Stripe prefix shares the same keyword.
+        kinds, _assignment = srd._secret_candidates(
+            ("rk_live_" + "A" * 24).encode("ascii"))
+        self.assertIn("Stripe live key", kinds)
         # Assignment alternatives, mixed case and separator variants.
         for name in ("api" + "key", "Api_Key", "API-KEY", "SECRET",
                      "PaSsWoRd", "passwd", "ACCESS_TOKEN",
@@ -1118,6 +1247,127 @@ class TestBuildChecks(DoctorTestCase):
         self.assert_code(payload, "SRD018")
         self.assert_code(payload, "SRD019")
 
+    def test_flagged_dir_contents_still_counted_and_scanned(self):
+        # Residue / .dSYM / DoNotShip folders are flagged once, but
+        # their contents still count toward totals and pass through
+        # the size, duplicate and secret checks.
+        blob = b"\x07" * (3 * srd.MIB)
+        self.write(".git/big.bin", blob)
+        self.write("__pycache__/copy.bin", blob)
+        self.write("Game.dSYM/Contents/big.bin", blob)
+        assignment = "pass" + "word = 'correct-horse-battery'"
+        self.write("__pycache__/settings.ini", assignment)
+        code, payload = self.check_json(
+            "--max-file-mb", "1", "--max-total-mb", "2",
+            "--duplicates")
+        self.assertEqual(code, 1)
+        self.assertEqual(self.codes(payload).count("SRD011"), 2)
+        self.assertEqual(self.codes(payload).count("SRD009"), 1)
+        self.assertGreaterEqual(self.codes(payload).count("SRD014"), 3)
+        self.assert_code(payload, "SRD015")
+        self.assert_code(payload, "SRD016")
+        self.assert_code(payload, "SRD013")
+        self.assertGreaterEqual(payload["summary"]["total_bytes"],
+                                9 * srd.MIB)
+
+    def test_flagged_dir_binary_is_not_the_executable(self):
+        (self.build / "game.exe").unlink()
+        self.write(".git/game.exe", make_pe())
+        code, payload = self.check_json("--expect-exe", "game.exe")
+        self.assertEqual(code, 1)
+        self.assert_code(payload, "SRD002")
+        self.assert_code(payload, "SRD003")
+
+    def test_source_archive_and_editor_residue_warns(self):
+        for rel in ("main.cs", "engine.cpp", "game.h", "tool.py",
+                    "game.sln", "game.csproj", "art.psd", "scene.blend",
+                    "level.unity", "asset.uasset", "backup.zip",
+                    "data.7z", "data.rar", "disc.iso", "notes.orig",
+                    "patch.rej", ".main.swp", "save.old", "dl.part",
+                    ".vs/state.bin", ".idea/state.bin",
+                    ".vscode/state.bin", "node_modules/pkg/index.js",
+                    "Library/state.bin", "Temp/state.bin",
+                    "Logs/state.bin", "obj/state.bin",
+                    "DerivedData/state.bin", ".gradle/state.bin"):
+            self.write(rel, b"x")
+        code, payload = self.check_json()
+        self.assertEqual(payload["summary"]["errors"], 0)
+        self.assertGreaterEqual(self.codes(payload).count("SRD011"), 27)
+
+    def test_debug_symbol_variants(self):
+        for rel in ("a.dSYM", "a.sym", "a.map", "a.dwp",
+                    "a.pdb.gz", "a.ilk.txt", "x.debug.so"):
+            self.write(rel, b"x")
+        code, payload = self.check_json()
+        self.assertEqual(self.codes(payload).count("SRD009"), 7)
+
+    def test_donotship_variants(self):
+        for rel in ("Game_BurstDebugInformation_DoNotShipIt/x.txt",
+                    "BurstDebugInformation_DoNotShip/x.txt",
+                    "Game_DoNotShip/x.txt",
+                    "Game_BackUpThisFolder_ButDontShipItWithYourGame1"
+                    "/x.txt",
+                    "Other_DoNotShip"):
+            self.write(rel, b"x")
+        code, payload = self.check_json()
+        self.assertEqual(code, 1)
+        self.assertEqual(self.codes(payload).count("SRD010"), 5)
+        # The "ship" fast gate and the segment cache must not
+        # change verdicts for ordinary or near-miss names.
+        for name in ("data", "textures", "level1", "game.exe",
+                     "readme.txt", "shipping", "shipyard",
+                     "Game_DoNotShipAssets", "dontshipper"):
+            self.assertFalse(srd._is_donotship_name(name), name)
+        for name in ("Game_DoNotShip", "Game_DontShipIt2",
+                     "BurstDebugInformation_DoNotShip",
+                     "Game_BackUpThisFolder_ButDontShipItWithYourGame"):
+            self.assertTrue(srd._is_donotship_name(name), name)
+
+    def test_empty_dir_judged_by_physical_children(self):
+        # A parent holding only a flagged or ignored child is not
+        # empty, and neither is one holding only an ignored file.
+        self.write("parent/.git/config", "[core]")
+        self.write("ignored_dir/skip.log", "x")
+        self.write("ignored_file/skip.log", "x")
+        (self.build / "hollow").mkdir()
+        code, payload = self.check_json("--ignore", "*.log")
+        empty = [f["path"] for f in payload["findings"]
+                 if f["code"] == "SRD019"]
+        self.assertEqual(empty, ["hollow"])
+
+    def test_duplicates_by_total_waste(self):
+        blob = b"\x07" * (900 * 1024)
+        for i in range(20):
+            self.write("copy%02d.pak" % i, blob)
+        code, payload = self.check_json("--duplicates")
+        self.assert_code(payload, "SRD016")
+
+    def test_duplicate_pair_just_under_1mib(self):
+        blob = b"\x07" * (srd.MIB - 1)
+        self.write("a.pak", blob)
+        self.write("b.pak", blob)
+        code, payload = self.check_json("--duplicates")
+        self.assert_code(payload, "SRD016")
+
+    def test_hardlinks_are_not_duplicates(self):
+        blob = b"\x07" * srd.MIB
+        first = self.write("a.pak", blob)
+        try:
+            os.link(first, self.build / "b.pak")
+        except (OSError, NotImplementedError):
+            self.skipTest("hardlinks not supported here")
+        code, payload = self.check_json("--duplicates")
+        self.assert_no_code(payload, "SRD016")
+
+    def test_zero_byte_shared_library_is_error(self):
+        self.write("libgame.so", b"")
+        self.write("libgame.dylib", b"")
+        self.write("libgame.so.1", b"")
+        code, payload = self.check_json()
+        self.assertEqual(code, 1)
+        self.assertEqual(self.codes(payload).count("SRD018"), 3)
+        self.assert_no_code(payload, "SRD017")
+
     @unittest.skipIf(os.name == "nt", "case-insensitive filesystem")
     def test_case_collision(self):
         self.write("Data.pak", b"1")
@@ -1169,6 +1419,70 @@ class TestBuildChecks(DoctorTestCase):
         code, payload = self.check_json("--ignore", "steam_appid.txt")
         self.assertEqual(code, 0)
         self.assert_no_code(payload, "SRD001")
+
+    @unittest.skipIf(os.name == "nt", "case-insensitive filesystem")
+    def test_ignored_files_do_not_collide(self):
+        # Regression: ignoring both spellings (or one of them)
+        # still raised SRD020, so the finding could not be
+        # resolved with --ignore at all.
+        self.write("A.txt", b"1")
+        self.write("a.txt", b"2")
+        for patterns in (("A.txt", "a.txt"), ("A.txt",), ("*.txt",)):
+            args = []
+            for pattern in patterns:
+                args += ["--ignore", pattern]
+            code, payload = self.check_json(*args)
+            self.assertEqual(code, 0, patterns)
+            self.assert_no_code(payload, "SRD020")
+
+    def test_ignore_matching_is_case_insensitive(self):
+        # fnmatch applies os.path.normcase, so the same pattern
+        # used to match on Windows but not on Linux.  Matching is
+        # case-folded everywhere now, including non-ASCII names.
+        self.write("steam_appid.txt", "480")
+        self.write("notes.log", "x")
+        self.write("café.log", "x")
+        code, payload = self.check_json(
+            "--ignore", "STEAM_APPID.TXT",
+            "--ignore", "*.LOG",
+            "--ignore", "CAFÉ.LOG")
+        self.assertEqual(code, 0)
+        self.assert_no_code(payload, "SRD001")
+        self.assert_no_code(payload, "SRD011")
+        self.assertEqual(payload["summary"]["files"], 2)
+
+    def test_ignore_pattern_spellings_are_normalized(self):
+        # Each of these spellings used to match nothing, silently.
+        self.write("cache/blob.bin", b"x")
+        self.write("steam_appid.txt", "480")
+        self.write("traces/debug.log", "x")
+        self.write("data/one.pak", b"x")
+        code, payload = self.check_json(
+            "--ignore", "cache/",
+            "--ignore", "./steam_appid.txt",
+            "--ignore", "/traces//debug.log",
+            "--ignore", " data//one.pak ")
+        self.assertEqual(code, 0)
+        self.assert_no_code(payload, "SRD001")
+        self.assert_no_code(payload, "SRD011")
+        self.assertEqual(payload["summary"]["files"], 2)
+
+    def test_invalid_ignore_patterns_are_usage_errors(self):
+        for pattern in ("", "   ", ".", "./", "/", "[",
+                        "[]", "[z-a].txt", "a[!]", "!keep.log",
+                        "../outside.txt", "data/../x.txt"):
+            code, _, err = self.check("--ignore", pattern)
+            self.assertEqual(code, 2, pattern)
+            self.assertIn("ignore pattern", err)
+            self.assertNotIn("Traceback", err)
+        # Valid character classes still work, including a literal
+        # ']' member and negated classes.
+        self.write("a.log", "x")
+        self.write("].log", "x")
+        code, payload = self.check_json(
+            "--ignore", "[a].log", "--ignore", "[]].log")
+        self.assertEqual(code, 0)
+        self.assert_no_code(payload, "SRD011")
 
     def test_fail_on_never(self):
         self.write("steam_appid.txt", "480")
@@ -1316,6 +1630,40 @@ class TestAssets(DoctorTestCase):
         code, payload = self.check_assets()
         self.assertEqual(payload["summary"]["errors"], 0, payload)
         self.assertEqual(code, 0)
+
+    def test_optional_assets_checked_only_when_present(self):
+        self.write_full_set()
+        # Absent optional artwork is not an error.
+        code, payload = self.check_assets()
+        self.assertEqual(code, 0, payload)
+        self.assert_no_code(payload, "SRD025")
+        # Correct optional artwork passes too.
+        self.write_asset("page_background.png", make_png(1438, 810))
+        self.write_asset("bundle_header.png", make_png(707, 232))
+        self.write_asset("app_icon.jpg", make_jpeg(184, 184))
+        self.write_asset("event_cover.png", make_png(800, 450))
+        self.write_asset("event_header.png", make_png(1920, 622))
+        code, payload = self.check_assets()
+        self.assertEqual(payload["summary"]["errors"], 0, payload)
+        self.assertEqual(code, 0)
+
+    def test_optional_asset_wrong_size_and_app_icon_format(self):
+        self.write_full_set()
+        self.write_asset("page_background.png", make_png(1438, 809))
+        self.write_asset("bundle_header.png", make_png(706, 232))
+        # Right size but PNG: the app icon must be JPG.
+        self.write_asset("app_icon.png", make_png(184, 184))
+        self.write_asset("event_cover.png", make_png(801, 450))
+        self.write_asset("event_header.png", make_png(1920, 621))
+        code, payload = self.check_assets()
+        self.assertEqual(code, 1)
+        # Four wrong sizes; the app icon size is right.
+        self.assertEqual(self.codes(payload).count("SRD026"), 4,
+                         payload)
+        warnings = [f for f in payload["findings"]
+                    if f["code"] == "SRD032"]
+        self.assertEqual(len(warnings), 1, payload)
+        self.assertIn("app icon", warnings[0]["message"])
 
     def test_artwork_format_and_extension_mismatch(self):
         self.write_full_set()
@@ -1897,6 +2245,20 @@ class TestImageParsers(DoctorTestCase):
             "screenshot")
         self.assertEqual(
             srd.classify_asset("image.png", ("header",)), "header")
+        # Optional slots, including names containing "header".
+        self.assertEqual(srd.classify_asset("page_background.png"),
+                         "page_background")
+        self.assertEqual(srd.classify_asset("bundle_header.png"),
+                         "bundle_header")
+        self.assertEqual(srd.classify_asset("app_icon.jpg"),
+                         "app_icon")
+        self.assertEqual(srd.classify_asset("event_cover.png"),
+                         "event_cover")
+        self.assertEqual(srd.classify_asset("event_header.png"),
+                         "event_header")
+        self.assertEqual(
+            srd.classify_asset("image.png", ("event_header",)),
+            "event_header")
 
 
 class TestAiDisclosure(DoctorTestCase):
@@ -2087,7 +2449,10 @@ class TestConfig(DoctorTestCase):
 
     def test_bad_config_is_usage_error(self):
         for bad in ({"nope": 1}, {"fail_on": "sometimes"},
-                    {"ignore": "x"}, {"max_file_mb": -1},
+                    {"ignore": "x"}, {"ignore": [""]},
+                    {"ignore": ["[z-a].txt"]},
+                    {"ignore": ["../outside.txt"]},
+                    {"max_file_mb": -1},
                     {"require_steam_api": "yes"},
                     {"assets": 3}, {"assets": ""},
                     {"ai_disclosure": []}, {"scripts": {}},
@@ -2990,6 +3355,7 @@ class TestInstallScriptAndProperties(ScriptTestCase):
                 self.assert_code(payload, expected)
 
     def test_good_install_script_passes(self):
+        self.write_content("redist/setup.exe", make_pe())
         self.write_content(
             "installscript.vdf",
             '"InstallScript" { "Run Process" '
@@ -2999,6 +3365,98 @@ class TestInstallScriptAndProperties(ScriptTestCase):
         code, payload, _ = self.run_scripts()
         self.assertEqual(code, 0, payload)
         self.assertEqual(payload["summary"]["warnings"], 0)
+
+    def test_install_process_must_ship_in_depot(self):
+        self.write_content(
+            "installscript.vdf",
+            '"InstallScript" { "Run Process" '
+            '{ "Process 1" "%INSTALLDIR%\\\\redist\\\\nope.exe" '
+            '"Command 1" "/quiet" } }')
+        self.install_pair()
+        code, payload, _ = self.run_scripts()
+        self.assertEqual(code, 1)
+        self.assert_code(payload, "SRD131")
+        # Present in the content root but excluded from the depot.
+        self.write_content("redist/nope.exe", b"x")
+        self.install_pair(exclusions=["redist/nope.exe"])
+        code, payload, _ = self.run_scripts()
+        self.assertEqual(code, 1)
+        self.assert_code(payload, "SRD131")
+        # Shipped at the named path passes.
+        self.install_pair()
+        code, payload, _ = self.run_scripts()
+        self.assertEqual(code, 0, payload)
+        self.assert_no_code(payload, "SRD131")
+
+    def test_install_process_empty_and_per_process_silent(self):
+        self.write_content("setup.exe", b"x")
+        self.write_content("other.exe", b"x")
+        self.write_content(
+            "installscript.vdf",
+            '"InstallScript" { "Run Process" '
+            '{ "Process 1" "" "Command 1" "/quiet" } }')
+        self.install_pair()
+        code, payload, _ = self.run_scripts()
+        self.assertEqual(code, 1)
+        self.assert_code(payload, "SRD132")
+        # Process 2 needs its own silent flag.
+        self.write_content(
+            "installscript.vdf",
+            '"InstallScript" { "Run Process" '
+            '{ "Process 1" "setup.exe" "Command 1" "/quiet" '
+            '"Process 2" "other.exe" } }')
+        self.install_pair()
+        code, payload, _ = self.run_scripts()
+        self.assert_code(payload, "SRD133")
+        # MSI /qn and /passive count as silent.
+        self.write_content(
+            "installscript.vdf",
+            '"InstallScript" { "Run Process" '
+            '{ "Process 1" "setup.exe" "Command 1" "/qn" '
+            '"Process 2" "other.exe" "Command 2" "/passive" } }')
+        self.install_pair()
+        code, payload, _ = self.run_scripts()
+        self.assertEqual(code, 0, payload)
+        self.assert_no_code(payload, "SRD133")
+
+    def test_install_script_typo_and_empty_warn(self):
+        self.write_content(
+            "installscript.vdf",
+            '"InstallScript" { "Run Proces" '
+            '{ "Process 1" "setup.exe" } }')
+        self.install_pair()
+        code, payload, _ = self.run_scripts()
+        self.assert_code(payload, "SRD137")
+        self.write_content("installscript.vdf", '"InstallScript" { }')
+        self.install_pair()
+        code, payload, _ = self.run_scripts()
+        self.assert_code(payload, "SRD132")
+        self.assertEqual(payload["summary"]["errors"], 0)
+
+    def test_install_script_conditional_is_info(self):
+        self.install_pair(
+            install_value='"missing.vdf" [$WIN32]')
+        code, payload, _ = self.run_scripts()
+        self.assertEqual(code, 0, payload)
+        self.assert_code(payload, "SRD147")
+        self.assert_no_code(payload, "SRD131")
+
+    def test_install_script_relocated_mapping_warns(self):
+        self.write_content(
+            "installscript.vdf",
+            '"InstallScript" { "Run Process" '
+            '{ "Process 1" "game.exe" "Command 1" "/quiet" } }')
+        self.install_pair(mappings=[
+            '"FileMapping" { "LocalPath" "game.exe" '
+            '"DepotPath" "." }',
+            '"FileMapping" { "LocalPath" "data.pak" '
+            '"DepotPath" "." }',
+            '"FileMapping" { "LocalPath" "installscript.vdf" '
+            '"DepotPath" "scripts" }'])
+        code, payload, _ = self.run_scripts()
+        self.assertEqual(code, 0, payload)
+        self.assert_code(payload, "SRD131")
+        self.assertGreaterEqual(payload["summary"]["warnings"], 1)
 
     def test_file_properties(self):
         self.app_script()
@@ -3018,6 +3476,89 @@ class TestInstallScriptAndProperties(ScriptTestCase):
             '"Attributes" "versionedconfig" }'))
         code, payload, _ = self.run_scripts()
         self.assert_code(payload, "SRD136")
+
+    def test_file_properties_malformed_entries(self):
+        self.app_script()
+        cases = [
+            # Empty / whitespace-only Attributes (D1).
+            ('"FileProperties" { "LocalPath" "data.pak" '
+             '"Attributes" "" }', "SRD135"),
+            ('"FileProperties" { "LocalPath" "data.pak" '
+             '"Attributes" "   " }', "SRD135"),
+            # Missing / section / empty LocalPath (D2).
+            ('"FileProperties" { "Attributes" "userconfig" }',
+             "SRD136"),
+            ('"FileProperties" { "LocalPath" { "x" "y" } '
+             '"Attributes" "userconfig" }', "SRD136"),
+            ('"FileProperties" { "LocalPath" "" '
+             '"Attributes" "userconfig" }', "SRD136"),
+            # Scalar instead of a section (D3).
+            ('"FileProperties" "data.pak"', "SRD135"),
+        ]
+        for extra, expected in cases:
+            with self.subTest(extra=extra):
+                self.depot_script(extra="  " + extra)
+                code, payload, _ = self.run_scripts()
+                self.assertEqual(code, 1, payload)
+                errors = [f for f in payload["findings"]
+                          if f["code"] == expected]
+                self.assertTrue(errors, payload)
+                self.assertTrue(
+                    all(f["severity"] == "error" for f in errors),
+                    payload)
+
+    def test_file_properties_conditional_is_info(self):
+        self.app_script()
+        # Conditional section: bad Attributes and a missing target
+        # must not become unconditional errors (D4).
+        self.depot_script(extra=(
+            '  "FileProperties" [$WIN32] { '
+            '"LocalPath" "missing.cfg" "Attributes" "readonly" }'))
+        code, payload, _ = self.run_scripts()
+        self.assertEqual(code, 0, payload)
+        self.assert_code(payload, "SRD147")
+        self.assert_no_code(payload, "SRD135")
+        self.assert_no_code(payload, "SRD136")
+        # Conditional duplicate Attributes variant likewise.
+        self.depot_script(extra=(
+            '  "FileProperties" { "LocalPath" "data.pak" '
+            '"Attributes" "userconfig" '
+            '"Attributes" "readonly" [!$WIN32] }'))
+        code, payload, _ = self.run_scripts()
+        self.assertEqual(code, 0, payload)
+        self.assert_code(payload, "SRD147")
+        self.assert_no_code(payload, "SRD135")
+        self.assert_no_code(payload, "SRD137")
+
+    def test_file_properties_target_segment_matching(self):
+        self.app_script()
+        self.write_content("config/settings.ini")
+        self.write_content("deep/sub/deep.ini")
+        cases = [
+            # Filename alone no longer reaches into a subfolder.
+            ("settings.ini", True),
+            # '*' stays within one segment.
+            ("deep/*.ini", True),
+            # '**' spans depths explicitly.
+            ("deep/**/*.ini", False),
+            ("config/*.ini", False),
+            # Double slashes are normalised away.
+            ("config//settings.ini", False),
+            ("./config/settings.ini", False),
+            # Absolute paths still match nothing.
+            ("/data.pak", True),
+        ]
+        for target, expect_warning in cases:
+            with self.subTest(target=target):
+                self.depot_script(extra=(
+                    '  "FileProperties" { "LocalPath" "%s" '
+                    '"Attributes" "userconfig" }' % target))
+                code, payload, _ = self.run_scripts()
+                self.assertEqual(code, 0, payload)
+                if expect_warning:
+                    self.assert_code(payload, "SRD136")
+                else:
+                    self.assert_no_code(payload, "SRD136")
 
 
 class TestCheckWithScripts(ScriptTestCase):
@@ -3181,6 +3722,24 @@ class TestDepotFinalSetChecks(ScriptTestCase):
         self.assert_no_code(payload, "SRD143")
         self.assert_no_code(payload, "SRD146")
 
+    def test_debug_crt_and_macho32_in_final_set(self):
+        self.write_content("msvcp140d.dll", make_pe())
+        self.write_content("game_mac", make_macho32())
+        self.clean_pair()
+        code, payload, _ = self.run_scripts()
+        self.assertEqual(code, 1, payload)  # SRD063 is an error
+        self.assertEqual(self.codes(payload).count("SRD061"), 1)
+        self.assertEqual(self.codes(payload).count("SRD063"), 1)
+        # The 32-bit binary does not satisfy the executable check,
+        # but game.exe from the clean pair does.
+        self.assert_no_code(payload, "SRD143")
+        # Excluding both clears the findings.
+        self.depot_script(exclusions=["msvcp140d.dll", "game_mac"])
+        code, payload, _ = self.run_scripts()
+        self.assertEqual(code, 0, payload)
+        self.assert_no_code(payload, "SRD061")
+        self.assert_no_code(payload, "SRD063")
+
     def test_residue_and_debug_symbols_in_final_set(self):
         for rel in ("output.log", "crash.dmp", ".DS_Store",
                     "Thumbs.db", ".git/config",
@@ -3203,6 +3762,154 @@ class TestDepotFinalSetChecks(ScriptTestCase):
         self.assertEqual(code, 0, payload)
         self.assert_no_code(payload, "SRD144")
         self.assert_no_code(payload, "SRD145")
+
+    def test_final_set_judged_by_destination_path(self):
+        for rel in ("a.txt", "b.txt", "c.txt", "d.txt",
+                    "Logs/readme.txt"):
+            self.write_content(rel, b"x")
+        self.app_script()
+        self.depot_script(mappings=[
+            '"FileMapping" { "LocalPath" "game.exe" '
+            '"DepotPath" "." }',
+            '"FileMapping" { "LocalPath" "data.pak" '
+            '"DepotPath" "." }',
+            '"FileMapping" { "LocalPath" "a.txt" '
+            '"DepotPath" ".git" }',
+            '"FileMapping" { "LocalPath" "b.txt" '
+            '"DepotPath" "Game_DoNotShip" }',
+            '"FileMapping" { "LocalPath" "c.txt" '
+            '"DepotPath" "x.pdb" }',
+            '"FileMapping" { "LocalPath" "d.txt" '
+            '"DepotPath" ".env" }',
+            '"FileMapping" { "LocalPath" "Logs/readme.txt" '
+            '"DepotPath" "docs" }'])
+        code, payload, _ = self.run_scripts()
+        self.assertEqual(code, 1, payload)
+        by_code = {}
+        for finding in payload["findings"]:
+            by_code.setdefault(finding["code"], set()).add(
+                finding["path"])
+        self.assertIn("a.txt", by_code.get("SRD144", set()))
+        self.assertIn("b.txt", by_code.get("SRD129", set()))
+        self.assertIn("c.txt", by_code.get("SRD127", set()))
+        self.assertIn("d.txt", by_code.get("SRD128", set()))
+        # Relocated to a clean destination: no residue warning.
+        self.assertNotIn("Logs/readme.txt",
+                         by_code.get("SRD144", set()))
+        # A backslash in a Linux filename is a depot separator.
+        if os.name != "nt":
+            self.write_content("sub\\steam_appid.txt", b"1000")
+            self.depot_script(
+                mappings=['"FileMapping" { "LocalPath" "*" '
+                          '"DepotPath" "." "Recursive" "1" }'],
+                exclusions=["a.txt", "b.txt", "c.txt", "d.txt",
+                            "Logs/readme.txt"])
+            code, payload, _ = self.run_scripts()
+            self.assertEqual(code, 1, payload)
+            self.assert_code(payload, "SRD126")
+
+    def test_special_and_symlink_mapped_warn_by_default(self):
+        made = []
+        if hasattr(os, "mkfifo"):
+            os.mkfifo(self.content / "pipe")
+            made.append("pipe")
+        try:
+            os.symlink(self.content / "data.pak",
+                       self.content / "link.txt")
+            made.append("link.txt")
+        except (OSError, NotImplementedError):
+            pass
+        if not made:
+            self.skipTest("no FIFO/symlink support")
+        self.app_script()
+        mappings = [
+            '"FileMapping" { "LocalPath" "game.exe" '
+            '"DepotPath" "." }',
+            '"FileMapping" { "LocalPath" "data.pak" '
+            '"DepotPath" "." }']
+        mappings += [
+            '"FileMapping" { "LocalPath" "%s" "DepotPath" "." }'
+            % name for name in made]
+        self.depot_script(mappings=mappings)
+        for extra in ((), ("--scan-content",)):
+            code, payload, _ = self.run_scripts(None, *extra)
+            self.assertEqual(code, 0, payload)  # warnings only
+            warned = [f["path"] for f in payload["findings"]
+                      if f["code"] == "SRD043"]
+            self.assertEqual(sorted(warned), sorted(made), payload)
+
+    def test_secret_filename_variants_in_final_set(self):
+        names = ("app.keystore", "app.jks", "key.ppk", "key.asc",
+                 "key.gpg", ".npmrc", ".pypirc", ".netrc",
+                 "auth.json", "token.txt", "secret.txt",
+                 "wallet.dat", "mycredentials.json")
+        for name in names:
+            self.write_content(name, b"x")
+        self.clean_pair()
+        code, payload, _ = self.run_scripts()
+        self.assertEqual(code, 1, payload)
+        flagged = {f["path"] for f in payload["findings"]
+                   if f["code"] == "SRD128"}
+        self.assertTrue(set(names) <= flagged, flagged)
+
+    def test_flagged_folder_exe_empty_and_app_launcher(self):
+        self.write_content(".git/game.exe",
+                           make_pe(imports=["KERNEL32.dll"]))
+        self.write_content("empty.dat", b"")
+        self.app_script()
+        self.depot_script(mappings=[
+            '"FileMapping" { "LocalPath" ".git/game.exe" '
+            '"DepotPath" ".git" }',
+            '"FileMapping" { "LocalPath" "data.pak" '
+            '"DepotPath" "." }',
+            '"FileMapping" { "LocalPath" "empty.dat" '
+            '"DepotPath" "." }'])
+        code, payload, _ = self.run_scripts()
+        self.assertEqual(code, 0, payload)  # warnings only
+        self.assert_code(payload, "SRD143")
+        self.assert_code(payload, "SRD144")
+        self.assert_code(payload, "SRD017")
+        # Plain text with only the execute bit is not a launcher;
+        # a shebang script in the bundle is.
+        if os.name == "nt":
+            self.skipTest("execute bit semantics differ on Windows")
+        launcher = self.write_content(
+            "Game.app/Contents/MacOS/Game", b"just text\n")
+        launcher.chmod(0o755)
+        self.depot_script(mappings=[
+            '"FileMapping" { "LocalPath" '
+            '"Game.app/Contents/MacOS/Game" '
+            '"DepotPath" "Game.app/Contents/MacOS" }',
+            '"FileMapping" { "LocalPath" "data.pak" '
+            '"DepotPath" "." }'])
+        _code, payload, _ = self.run_scripts()
+        self.assert_code(payload, "SRD143")
+        launcher.write_bytes(b"#!/bin/sh\nexec ./game\n")
+        launcher.chmod(0o755)
+        _code, payload, _ = self.run_scripts()
+        self.assert_no_code(payload, "SRD143")
+
+    def test_duplicate_copies_reported_once_per_source(self):
+        self.write_content("steam_appid.txt", b"1000")
+        self.write_content("output.log", b"x")
+        self.app_script()
+        self.depot_script(mappings=[
+            '"FileMapping" { "LocalPath" "game.exe" '
+            '"DepotPath" "." }',
+            '"FileMapping" { "LocalPath" "data.pak" '
+            '"DepotPath" "." }',
+            '"FileMapping" { "LocalPath" "steam_appid.txt" '
+            '"DepotPath" "a" }',
+            '"FileMapping" { "LocalPath" "steam_appid.txt" '
+            '"DepotPath" "b" }',
+            '"FileMapping" { "LocalPath" "output.log" '
+            '"DepotPath" "a" }',
+            '"FileMapping" { "LocalPath" "output.log" '
+            '"DepotPath" "b" }'])
+        code, payload, _ = self.run_scripts()
+        self.assertEqual(code, 1, payload)
+        self.assertEqual(self.codes(payload).count("SRD126"), 1)
+        self.assertEqual(self.codes(payload).count("SRD144"), 1)
 
     def test_check_with_scripts_forwards_scan_content(self):
         assignment = "pass" + "word = 'correct-horse-battery'"
@@ -3535,6 +4242,100 @@ class TestHtmlAndOutput(DoctorTestCase):
         self.assertIn("<caption>Suppressed findings</caption>", details)
         self.assertIn("SRD001", details)
         self.assertIn("steam_appid.txt", details)
+
+    def _assets_dir(self):
+        assets = self.root / "assets"
+        assets.mkdir(exist_ok=True)
+        return assets
+
+    def test_html_asset_preview_contact_sheet(self):
+        assets = self._assets_dir()
+        self.write("header_capsule.png", make_png(920, 430),
+                   base=assets)
+        self.write("small_capsule.png", make_png(462, 174),
+                   base=assets)
+        self.write("main_capsule.jpg", make_jpeg(1232, 706),
+                   base=assets)
+        self.write("library_logo.png",
+                   make_png(1280, 400, color_type=6), base=assets)
+        for i in range(5):
+            self.write("screenshot_%d.png" % i,
+                       make_png(1920, 1080) + bytes([i]),
+                       base=assets)
+        code, out, _ = self.check("--format", "html",
+                                  "--assets", str(assets))
+        self.assertIn("Artwork preview", out)
+        self.assertIn("data:image/png;base64,", out)
+        self.assertIn("data:image/jpeg;base64,", out)
+        for label in ("Header capsule", "Small capsule",
+                      "Main capsule", "Vertical capsule",
+                      "Library capsule", "Library header",
+                      "Library hero", "Library logo", "Screenshot"):
+            self.assertIn("<h3>%s</h3>" % label, out)
+        self.assertIn("header_capsule.png", out)
+        self.assertIn("920x430", out)
+        self.assertIn("required: 920x430", out)
+        # Small capsule at Steam's auto-generated sizes, one embed.
+        self.assertIn("asset-small-184", out)
+        self.assertIn("184x69", out)
+        self.assertIn("120x45", out)
+        self.assertEqual(out.count("--asset-preview:"), 1)
+        # Logo over a checkerboard; missing slots are placeholders.
+        self.assertIn("asset-checkerboard", out)
+        self.assertIn("asset-card-missing", out)
+        self.assertIn(">Missing</p>", out)
+        self.assertNotIn("<script", out)
+
+    def test_html_no_asset_preview_without_assets(self):
+        code, out, _ = self.check("--format", "html")
+        self.assertEqual(code, 0)
+        self.assertNotIn("Artwork preview", out)
+        self.assertNotIn("data:image/", out)
+
+    def test_html_asset_preview_omissions_and_escaping(self):
+        assets = self._assets_dir()
+        # Wrong size but embeddable, hostile filename.
+        self.write("<script>_header.png", make_png(100, 100),
+                   base=assets)
+        # Valid WEBP: checked, but never embedded.
+        self.write("small_capsule.webp", make_webp_vp8(462, 174),
+                   base=assets)
+        # Over the per-file preview cap.
+        self.write("main_capsule.png",
+                   make_png(1232, 706) + b"\x00" * (6 * srd.MIB),
+                   base=assets)
+        # Corrupt asset: shown as a damaged card, not embedded.
+        self.write("vertical_capsule.png", b"not an image at all",
+                   base=assets)
+        code, out, _ = self.check("--format", "html",
+                                  "--assets", str(assets))
+        self.assertIn("&lt;script&gt;_header.png", out)
+        self.assertNotIn("<script", out)
+        self.assertIn("wrong size", out)
+        self.assertIn("format webp", out)
+        self.assertIn("preview embeds PNG/JPG only", out)
+        self.assertNotIn("data:image/webp", out)
+        self.assertIn("over the 5 MiB per-file preview cap", out)
+        self.assertIn("corrupt or unreadable", out)
+        # Only the header PNG was embedded.
+        self.assertEqual(out.count("data:image/png;base64,"), 1)
+
+    def test_html_asset_preview_total_cap_and_screenshot_limit(self):
+        assets = self._assets_dir()
+        for i in range(12):
+            self.write("screenshot_%02d.png" % i,
+                       make_png(1920, 1080) + bytes([i]) * 64,
+                       base=assets)
+        old_total = srd.ASSET_PREVIEW_MAX_TOTAL_BYTES
+        srd.ASSET_PREVIEW_MAX_TOTAL_BYTES = 200
+        try:
+            code, out, _ = self.check("--format", "html",
+                                      "--assets", str(assets))
+        finally:
+            srd.ASSET_PREVIEW_MAX_TOTAL_BYTES = old_total
+        self.assertIn("total preview cap", out)
+        self.assertIn("2 more screenshot(s) not shown", out)
+        self.assertLessEqual(out.count("data:image/png;base64,"), 2)
 
     def test_output_writes_same_content_as_stdout(self):
         self.write("steam_appid.txt", "480")
@@ -3876,22 +4677,22 @@ class TestContractStability(DoctorTestCase):
     """1.x contract: version, rule codes, completion, JSON, exit codes."""
 
     def test_version_is_1_1_0_everywhere(self):
-        self.assertEqual(srd.__version__, "1.3.0")
+        self.assertEqual(srd.__version__, "1.4.0")
         pyproject = (Path(__file__).resolve().parent.parent
                      / "pyproject.toml").read_text(encoding="utf-8")
-        self.assertIn('version = "1.3.0"', pyproject)
+        self.assertIn('version = "1.4.0"', pyproject)
         with self.assertRaises(SystemExit) as ctx:
             with redirect_stdout(io.StringIO()) as out:
                 srd.main(["--version"])
         self.assertEqual(ctx.exception.code, 0)
         self.assertEqual(out.getvalue().strip(),
-                         "steam-release-doctor 1.3.0")
+                         "steam-release-doctor 1.4.0")
 
     def test_rule_codes_complete_and_described(self):
-        expected = ({"SRD%03d" % n for n in range(1, 61)}
+        expected = ({"SRD%03d" % n for n in range(1, 64)}
                     | {"SRD%03d" % n for n in range(100, 148)})
         self.assertEqual(set(srd.RULE_DESCRIPTIONS), expected)
-        self.assertEqual(len(srd.RULE_DESCRIPTIONS), 108)
+        self.assertEqual(len(srd.RULE_DESCRIPTIONS), 111)
         for code, text in srd.RULE_DESCRIPTIONS.items():
             self.assertTrue(text.strip(), code)
         source = (Path(__file__).resolve().parent.parent
@@ -3948,6 +4749,7 @@ class TestContractStability(DoctorTestCase):
             self.assertEqual(ctx.exception.code, 2, argv)
 
     def test_help_for_every_command(self):
+        outputs = {}
         for argv in (["--help"], ["check", "--help"],
                      ["check-scripts", "--help"],
                      ["init-config", "--help"],
@@ -3957,6 +4759,22 @@ class TestContractStability(DoctorTestCase):
                     srd.main(argv)
             self.assertEqual(ctx.exception.code, 0, argv)
             self.assertIn("usage:", out.getvalue(), argv)
+            outputs[argv[0]] = " ".join(out.getvalue().split())
+            self.assertIn(
+                "exit codes: 0 = pass, 1 = findings meet the "
+                "--fail-on threshold, 2 = usage or input/output error",
+                outputs[argv[0]], argv)
+        for command in ("check", "check-scripts"):
+            self.assertIn("report format (default text)",
+                          outputs[command], command)
+            self.assertIn(
+                "minimum finding severity that makes the command fail "
+                "(default error; a config file may set it)",
+                outputs[command], command)
+        self.assertIn(
+            "config file to write (default steam-release-doctor.json; "
+            "an existing file is not overwritten)",
+            outputs["init-config"])
 
 
 if __name__ == "__main__":

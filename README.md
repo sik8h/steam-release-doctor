@@ -102,6 +102,11 @@ scripts complete commands, options (including `-h`), `--format` and
   problem).
 - Debug symbols and Unity `*_DoNotShip` / `*_BackUpThisFolder_ButDontShipItWithYourGame`
   folders.
+- Debug CRT DLLs such as `MSVCP*D.dll`, `VCRUNTIME*D.dll`, and
+  `ucrtbased.dll`, whether shipped or imported (SRD061, warning);
+  mismatched Unity `<name>.exe` / `<name>_Data` pairs (SRD062, warning);
+  and 32-bit-only Mach-O binaries, which macOS no longer runs
+  (SRD063, error).
 - Development leftovers such as `.log`, `.dmp`, `.DS_Store`, and similar files.
 - Special files such as FIFOs and device files, reported as warnings and
   skipped without being opened.
@@ -157,6 +162,12 @@ PNG, JPG, GIF, WEBP, MP4, and WEBM), image width below the recommended
 longer than 12 seconds, screenshots plus description GIFs totaling 15 MB or
 more, and unparseable files. If there are no description assets, these checks
 are skipped.
+
+Optional artwork in the same folder is checked only when present, so a
+missing file is not an error: Page Background 1438×810, Bundle Header
+707×232, App Icon 184×184 JPG, Event Cover 800×450, and Event Header
+1920×622. A present file with the wrong dimensions is an error
+(SRD026); a non-JPG App Icon is a warning (SRD032).
 
 ### AI disclosure (`--ai-disclosure`)
 
@@ -298,6 +309,15 @@ python3 steam_release_doctor.py check build/windows \
   resources: a summary plus a findings table, with baseline-suppressed
   findings in a collapsed section. Long paths wrap inside the table, and
   the table includes column scopes and a caption for screen readers.
+  With `--assets`, it also includes an artwork preview contact sheet:
+  one card per artwork slot with the actual image embedded, file name,
+  actual and required dimensions, format, size, and status; missing
+  slots show an empty placeholder, the Small capsule is also shown at
+  Steam's generated 184×69 and 120×45 sizes, and the logo sits on a
+  transparency checkerboard. Only PNG/JPG images are embedded, up to
+  5 MiB per file and 20 MiB in total (at most 10 screenshots), with
+  omissions explained. The report therefore contains your original
+  artwork; treat it accordingly when sharing.
 - `--output FILE` writes the report to `FILE` in any output format. If the
   file cannot be written, the tool exits with code 2.
 
@@ -326,8 +346,8 @@ Version 1.0.0 declares a stable interface for the 1.x series:
 - New checks and new options may be added in minor releases.
 - If the severity of an existing check ever changes, the change will be
   called out explicitly in the CHANGELOG.
-- Check code ranges: build folder SRD001-SRD060, SteamPipe scripts
-  SRD100-SRD147 (including the baseline code SRD140), 108 check codes
+- Check code ranges: build folder SRD001-SRD063, SteamPipe scripts
+  SRD100-SRD147 (including the baseline code SRD140), 111 check codes
   in total. Platform conditionals such as `[$WIN32]` cannot be
   evaluated locally, so conditional entries are reported as
   SRD147 info and are not treated as unconditional.

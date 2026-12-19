@@ -4,17 +4,33 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "steam-release-doctor"
-version = "1.3.0"
+version = "1.4.0"
 description = "Pre-flight checks for a Steam release build: shipped steam_appid.txt, missing DLL dependencies, debug and secret files, capsule artwork sizes, the generative-AI disclosure draft, and SteamPipe build scripts (VDF)."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.9"
 keywords = ["steam", "steamworks", "gamedev", "release", "lint", "ci"]
 classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Topic :: Games/Entertainment",
+    "Topic :: Software Development :: Quality Assurance",
+    "Topic :: Utilities",
 ]
+
+[project.urls]
+Homepage = "https://github.com/sik8h/steam-release-doctor"
+Repository = "https://github.com/sik8h/steam-release-doctor"
+Issues = "https://github.com/sik8h/steam-release-doctor/issues"
 
 [project.scripts]
 steam-release-doctor = "steam_release_doctor:main"

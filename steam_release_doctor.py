@@ -15,6 +15,7 @@ Standard library only.  Nothing is uploaded or executed; the tool only reads.
 from __future__ import annotations
 
 import argparse
+import base64
 import fnmatch
 import hashlib
 import html
@@ -28,10 +29,11 @@ import sys
 import tempfile
 import unicodedata
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from urllib.parse import quote
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 TOOL = "steam-release-doctor"
 
 MIB = 1024 * 1024
@@ -86,6 +88,10 @@ class Report:
     findings: list = field(default_factory=list)
     suppressed_findings: list = field(default_factory=list)
     baseline_applied: bool = False
+    # Artwork inventory for the HTML contact sheet only.  It is not
+    # part of as_dict(): the JSON schema is a stability contract.
+    # None means no --assets folder was scanned.
+    asset_preview: object = None
 
     def add(self, code, severity, path, message, hint=""):
         self.findings.append(Finding(code, severity, path, message, hint))
@@ -160,6 +166,105 @@ CONFIG_BOOL_KEYS = (
 
 class ConfigError(Exception):
     pass
+
+
+def _validate_ignore_glob(pattern, original):
+    """Reject glob syntax fnmatch would silently treat as literal.
+
+    ``fnmatch`` never raises for an unterminated or reversed
+    character class; it just produces a pattern that matches
+    nothing useful.  For an ignore list that is a silent failure:
+    the user believes a path is excluded when it is not.  Validate
+    the bracket expressions (the only place fnmatch syntax can be
+    malformed) so the caller can report a usage error instead.
+    """
+    i = 0
+    while i < len(pattern):
+        if pattern[i] != "[":
+            i += 1
+            continue
+        j = i + 1
+        if j < len(pattern) and pattern[j] == "!":
+            j += 1
+        content_start = j
+        # A ']' immediately after '[' or '[!' is a literal member.
+        if j < len(pattern) and pattern[j] == "]":
+            j += 1
+        while j < len(pattern) and pattern[j] != "]":
+            j += 1
+        if j >= len(pattern) or j == content_start:
+            raise ConfigError(
+                "invalid ignore pattern %r: unterminated or empty "
+                "character class" % (original,))
+        # A '-' between two members is a range; reversed ranges
+        # such as [z-a] are malformed.  A leading or trailing '-'
+        # is a literal member.
+        for pos in range(content_start + 1, j - 1):
+            if pattern[pos] == "-" and \
+                    pattern[pos - 1] > pattern[pos + 1]:
+                raise ConfigError(
+                    "invalid ignore pattern %r: reversed character "
+                    "range %r" % (original, pattern[pos - 1:pos + 2]))
+        i = j + 1
+
+
+def _normalize_ignore_pattern(pattern):
+    """Normalize one ignore glob, or raise ConfigError.
+
+    Matching is case-insensitive on every platform (the depot
+    targets Windows and default macOS volumes), so patterns are
+    stored NFC-normalized and case-folded and subjects are folded
+    the same way in _ignored.  Common spellings that used to
+    match nothing are normalized: surrounding whitespace,
+    backslash separators, duplicate slashes, a leading ``./`` or
+    ``/``, ``/./`` segments and a trailing slash (``cache/``
+    names the cache folder).  Empty patterns, a bare ``.`` and
+    ``..`` segments cannot name anything inside the build and are
+    usage errors, as is malformed glob syntax.
+    """
+    if not isinstance(pattern, str):
+        raise ConfigError(
+            "ignore patterns must be strings, got %r" % (pattern,))
+    original = pattern
+    pat = unicodedata.normalize("NFC", pattern.strip())
+    pat = pat.replace("\\", "/")
+    pat = re.sub(r"/+", "/", pat)
+    while pat.startswith("./"):
+        pat = pat[2:]
+    pat = pat.lstrip("/")
+    while pat.startswith("./"):
+        pat = pat[2:]
+    pat = pat.replace("/./", "/")
+    if pat.endswith("/."):
+        pat = pat[:-2]
+    if len(pat) > 1:
+        pat = pat.rstrip("/")
+    if not pat or pat == ".":
+        raise ConfigError(
+            "invalid ignore pattern %r: pattern must not be empty"
+            % (original,))
+    if "\x00" in pat:
+        raise ConfigError(
+            "invalid ignore pattern %r: NUL byte in pattern"
+            % (original,))
+    if pat.startswith("!"):
+        # gitignore-style negation is not supported; silently
+        # treating it as a literal name would exclude nothing.
+        raise ConfigError(
+            "invalid ignore pattern %r: negation is not supported; "
+            "use a character class such as [!x] for a literal '!'"
+            % (original,))
+    if ".." in pat.split("/"):
+        raise ConfigError(
+            "invalid ignore pattern %r: '..' cannot name a path "
+            "inside the build directory" % (original,))
+    pat = pat.casefold()
+    _validate_ignore_glob(pat, original)
+    return pat
+
+
+def _normalize_ignore_patterns(patterns):
+    return [_normalize_ignore_pattern(pattern) for pattern in patterns]
 
 
 def _is_number(value):
@@ -269,7 +374,17 @@ def load_config(path):
         )
     cfg = dict(DEFAULTS)
     for key, value in data.items():
-        if key in ("ignore", "expect_exe"):
+        if key == "ignore":
+            if not isinstance(value, list) or not all(
+                isinstance(v, str) for v in value
+            ):
+                raise ConfigError(
+                    "config key 'ignore' must be a list of strings")
+            try:
+                value = _normalize_ignore_patterns(value)
+            except ConfigError as exc:
+                raise ConfigError("config %s: %s" % (path, exc))
+        elif key == "expect_exe":
             if not isinstance(value, list) or not all(
                 isinstance(v, str) for v in value
             ):
@@ -349,6 +464,21 @@ def is_system_dll(name):
     if low.startswith("api-ms-") or low.startswith("ext-ms-"):
         return True
     return low in SYSTEM_DLLS
+
+
+# Debug builds of the Microsoft C/C++ runtime.  The trailing "d"
+# variants (msvcp140d.dll, vcruntime140_1d.dll, ucrtbased.dll) only
+# exist on machines with Visual Studio installed and must not be
+# redistributed; Steam's review expects a Release build instead.
+# The release names (msvcp140.dll, ucrtbase.dll) must not match.
+DEBUG_CRT_RE = re.compile(
+    r"^(?:(?:msvcp|msvcr|vcruntime)\d+(?:_\d+)?d|ucrtbased)\.dll$",
+    re.IGNORECASE)
+
+
+def _is_debug_crt_dll(name):
+    base = name.replace("\\", "/").rsplit("/", 1)[-1]
+    return DEBUG_CRT_RE.match(base) is not None
 
 
 class PEInfo:
@@ -595,6 +725,57 @@ def sniff_executable(path):
     return None
 
 
+_MACHO_THIN_32 = {b"\xfe\xed\xfa\xce": ">", b"\xce\xfa\xed\xfe": "<"}
+_MACHO_THIN_64 = {b"\xfe\xed\xfa\xcf": ">", b"\xcf\xfa\xed\xfe": "<"}
+# Fat magics map to (field endianness, fat_arch entry size).  The
+# 64-bit fat format (CAFEBABF) uses 32-byte entries, the classic
+# fat format 20-byte entries; cputype is the first field either way.
+_MACHO_FAT = {
+    b"\xca\xfe\xba\xbe": (">", 20), b"\xbe\xba\xfe\xca": ("<", 20),
+    b"\xca\xfe\xba\xbf": (">", 32), b"\xbf\xba\xfe\xca": ("<", 32),
+}
+_CPU_ARCH_ABI64 = 0x01000000
+
+
+def _macho_is_32bit_only(path):
+    """True if the file is a Mach-O with no 64-bit slice, else False.
+
+    Returns None when the file is not a Mach-O or the fat header is
+    malformed, so callers only error on a positive identification.
+    Modern macOS (10.15+) cannot run 32-bit code at all, so a
+    32-bit-only binary or library will never launch for players; a
+    fat binary that also carries a 64-bit slice is fine.
+    """
+    if not _is_regular_file(path):
+        return None
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(8192)
+    except OSError:
+        return None
+    if len(head) < 4:
+        return None
+    magic = head[:4]
+    if magic in _MACHO_THIN_32:
+        return True
+    if magic in _MACHO_THIN_64:
+        return False
+    if magic not in _MACHO_FAT or len(head) < 8:
+        return None
+    endian, entry_size = _MACHO_FAT[magic]
+    (count,) = struct.unpack_from(endian + "I", head, 4)
+    if count == 0 or count > 256:
+        return None
+    if len(head) < 8 + count * entry_size:
+        return None
+    for index in range(count):
+        (cpu_type,) = struct.unpack_from(
+            endian + "I", head, 8 + index * entry_size)
+        if cpu_type & _CPU_ARCH_ABI64:
+            return False
+    return True
+
+
 def arch_label(kind, arch):
     if kind == "pe":
         return PE_MACHINE_NAMES.get(arch, "machine 0x%04x" % (arch or 0))
@@ -781,11 +962,32 @@ RESERVED_NAMES = (
     | {"LPT%d" % i for i in range(1, 10)}
 )
 
-DEBUG_SYMBOL_EXTS = {".pdb", ".debug", ".ilk"}
-RESIDUE_EXTS = {".log", ".dmp", ".mdmp", ".tmp", ".bak"}
+DEBUG_SYMBOL_EXTS = {".pdb", ".debug", ".ilk", ".sym", ".map",
+                     ".dwp", ".dsym"}
+# Development residue: logs/dumps/temp files, source and project
+# files, editor backups and archives.  Some games ship archives or
+# scripts on purpose, so these are warnings, never errors.
+RESIDUE_EXTS = {
+    ".log", ".dmp", ".mdmp", ".tmp", ".bak", ".orig", ".rej",
+    ".swp", ".swo", ".old", ".part", ".crdownload", ".pyc", ".pyo",
+    ".cs", ".cpp", ".cxx", ".cc", ".h", ".hpp", ".py", ".sln",
+    ".csproj", ".vcxproj", ".psd", ".blend", ".unity", ".uasset",
+    ".umap", ".zip", ".7z", ".rar", ".iso", ".tar", ".suo", ".user",
+}
 RESIDUE_NAMES = {".ds_store", "thumbs.db", "desktop.ini"}
-RESIDUE_DIRS = {".git", ".svn", ".hg", "__pycache__"}
-SECRET_EXTS = {".pem", ".key", ".pfx", ".p12"}
+RESIDUE_DIRS = {
+    ".git", ".svn", ".hg", "__pycache__", ".vs", ".idea", ".vscode",
+    "node_modules", "library", "temp", "logs", "obj", "deriveddata",
+    ".gradle", ".terraform", ".cache",
+}
+SECRET_EXTS = {
+    ".pem", ".key", ".pfx", ".p12", ".keystore", ".jks", ".ppk",
+    ".asc", ".gpg",
+}
+SECRET_NAMES = {
+    ".npmrc", ".pypirc", ".netrc", "auth.json", "token.txt",
+    "secret.txt", "wallet.dat",
+}
 STEAM_API_NAMES = {
     "steam_api64.dll", "steam_api.dll",
     "libsteam_api.so", "libsteam_api.dylib",
@@ -805,11 +1007,14 @@ DEV_MARKER_RE = re.compile(
 # time, while ``bytes.__contains__`` is a fast C scan.  A pattern's regex
 # only runs when one of its substrings is present, so a file with no
 # candidate substring is never decoded.  The substrings must stay
-# necessary conditions -- broadening one (for example GitHub's ``gh``
-# for the whole ``ghp_...`` family) only costs a regex run, but
+# necessary conditions -- broadening one only costs a regex run, but
 # narrowing one past what the regex can match would silently drop
-# detections.  (GitHub also needs ``github_pat_`` separately: it does
-# not contain ``gh``.)
+# detections.  Keep them tight all the same: a broad substring such
+# as GitHub's ``gh`` occurs in ordinary words ("through", "night"),
+# so nearly every text file would be decoded and regex-scanned.
+# The ``gh[pousr]_`` prefixes are therefore listed individually
+# (``_secret_candidates`` gates them behind one ``gh`` scan), and
+# ``github_pat_`` is separate because it does not contain ``gh``.
 SECRET_PATTERNS = [
     ("private key block",
      re.compile(r"-----BEGIN\s+(?:[A-Z]+\s+)?PRIVATE KEY-----"),
@@ -819,7 +1024,7 @@ SECRET_PATTERNS = [
      (b"akia", b"asia")),
     ("GitHub token",
      re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})"),
-     (b"gh", b"github_pat_")),
+     (b"ghp_", b"gho_", b"ghu_", b"ghs_", b"ghr_", b"github_pat_")),
     ("Slack token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}"),
      (b"xox",)),
     ("JWT",
@@ -828,9 +1033,11 @@ SECRET_PATTERNS = [
      (b"eyj",)),
     ("Google API key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),
      (b"aiza",)),
+    # ``k_live_`` is the substring both Stripe prefixes share, so
+    # one scan covers the family.
     ("Stripe live key",
      re.compile(r"\b[sr]k_live_[0-9A-Za-z]{16,}\b"),
-     (b"sk_live_", b"rk_live_")),
+     (b"k_live_",)),
     ("OpenAI API key",
      re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b"),
      (b"sk-",)),
@@ -884,11 +1091,20 @@ def _secret_candidates(raw):
     if not raw.isascii():
         return {kind for kind, _pattern, _keywords in SECRET_PATTERNS}, True
     lowered = raw.lower()
-    kinds = {
-        kind
-        for kind, _pattern, keywords in SECRET_PATTERNS
-        if any(keyword in lowered for keyword in keywords)
-    }
+    kinds = set()
+    for kind, _pattern, keywords in SECRET_PATTERNS:
+        if kind == "GitHub token":
+            # Five ``gh[pousr]_`` prefixes share the ``gh`` gate:
+            # one scan decides whether the prefix scans are worth
+            # running at all, instead of five scans per file.
+            # ``github_pat_`` has no ``gh`` and is checked directly.
+            if b"github_pat_" in lowered or (
+                    b"gh" in lowered
+                    and any(keyword in lowered
+                            for keyword in keywords[:-1])):
+                kinds.add(kind)
+        elif any(keyword in lowered for keyword in keywords):
+            kinds.add(kind)
     assignment = any(keyword in lowered
                      for keyword in ASSIGNMENT_KEYWORDS)
     return kinds, assignment
@@ -950,32 +1166,104 @@ def _looks_like_placeholder(value, quoted=False):
     return False
 
 
+# Segment predicates below run once per path segment per depot
+# copy, so the same folder names repeat thousands of times on a
+# large build.  They are pure functions of the segment string;
+# caching them (bounded, so a pathological tree cannot grow the
+# cache without limit) removes that repeated work.
+@lru_cache(maxsize=8192)
 def _is_secret_filename(name):
     low = name.lower()
     if low.startswith(".env"):
         return low not in (".env.example", ".env.sample", ".env.template")
     if low.startswith(("id_rsa", "id_ed25519", "id_ecdsa", "id_dsa")):
         return not low.endswith(".pub")
-    if low.startswith("credentials"):
+    if "credentials" in low or low in SECRET_NAMES:
+        return True
+    stem = os.path.splitext(low)[0]
+    if stem in ("token", "tokens", "secret", "secrets"):
         return True
     return os.path.splitext(low)[1] in SECRET_EXTS
 
 
-def _is_donotship_dir(name):
+_NON_ALNUM_RE = re.compile(r"[^a-z0-9]")
+_DONOTSHIP_SUFFIX_RE = re.compile(
+    r"(?:^|[_-])(?:do_?not_?ship|dont_?ship)(?:it)?\d*$")
+
+
+@lru_cache(maxsize=8192)
+def _is_donotship_name(name):
+    """Unity 'do not ship' folders and their common variants.
+
+    Covers the canonical Burst/BackUp names (with or without the
+    game-name prefix, with a trailing copy number), a plain
+    ``Game_DoNotShip`` suffix, and the same names used for a file.
+    """
     low = name.lower()
-    return (
-        low.endswith("_burstdebuginformation_donotship")
-        or low.endswith("_backupthisfolder_butdontshipitwithyourgame")
-    )
+    # Every variant contains "ship"; ordinary segments (the vast
+    # majority on a large build) leave here without any regex work.
+    if "ship" not in low:
+        return False
+    stem = os.path.splitext(low)[0]
+    for candidate in (low, stem):
+        compact = _NON_ALNUM_RE.sub("", candidate)
+        if "burstdebuginformation" in compact and (
+                "donotship" in compact or "dontship" in compact):
+            return True
+        if "backupthisfolder" in compact and "dontship" in compact:
+            return True
+        if _DONOTSHIP_SUFFIX_RE.search(candidate):
+            return True
+    return False
+
+
+def _is_donotship_dir(name):
+    return _is_donotship_name(name)
+
+
+@lru_cache(maxsize=8192)
+def _is_flagged_dir_segment(segment):
+    """A depot folder that is itself told to leave the depot:
+    residue, .dSYM or DoNotShip.  A binary landing inside one does
+    not satisfy the depot executable requirement."""
+    low = segment.lower()
+    return (low in RESIDUE_DIRS or low.endswith(".dsym")
+            or _is_donotship_dir(segment))
+
+
+@lru_cache(maxsize=8192)
+def _is_debug_symbol_file(name):
+    """Debug symbols, including compound names (.pdb.gz, .ilk.txt,
+    x.debug.so) where the symbol marker is not the final suffix."""
+    parts = name.lower().split(".")
+    return any("." + part in DEBUG_SYMBOL_EXTS for part in parts[1:])
+
+
+@lru_cache(maxsize=8192)
+def _is_residue_file(name):
+    low = name.lower()
+    return os.path.splitext(low)[1] in RESIDUE_EXTS \
+        or low in RESIDUE_NAMES
 
 
 def _ignored(rel_posix, name, patterns):
-    for pattern in patterns:
-        pat = pattern.replace("\\", "/")
-        if fnmatch.fnmatch(rel_posix, pat) or fnmatch.fnmatch(name, pat):
+    """True when a path matches an ignore glob.
+
+    Patterns arrive normalized by _normalize_ignore_pattern
+    (NFC, case-folded, '/' separators); subjects are folded the
+    same way here.  fnmatchcase is used deliberately: plain
+    fnmatch applies os.path.normcase, which made matching
+    case-sensitive on Linux and case-insensitive on Windows for
+    the same depot and the same pattern list.
+    """
+    rel_key = unicodedata.normalize("NFC", rel_posix).casefold()
+    name_key = unicodedata.normalize("NFC", name).casefold()
+    for pat in patterns:
+        if fnmatch.fnmatchcase(rel_key, pat) or \
+                fnmatch.fnmatchcase(name_key, pat):
             return True
         if pat.endswith("/*") and (
-            rel_posix == pat[:-2] or rel_posix.startswith(pat[:-1])
+            rel_key == pat[:-2] or rel_key.startswith(pat[:-1])
         ):
             return True
     return False
@@ -987,6 +1275,15 @@ class FileEntry:
     rel: str          # posix-style, relative to the build dir
     name: str
     size: int
+    # Identity for hardlink detection (duplicates check); None when
+    # the entry was built without stat data (depot scan).
+    dev: int = None
+    ino: int = None
+    # True when the file sits inside a flagged residue / .dSYM /
+    # DoNotShip directory.  Such files still count toward size,
+    # duplicates and the secret scan, but they must not satisfy the
+    # executable / Steam API / DLL-dependency requirements.
+    in_flagged_dir: bool = False
 
 
 def scan_build(build_dir, cfg, report):
@@ -997,19 +1294,36 @@ def scan_build(build_dir, cfg, report):
     pe_files = []          # (entry, PEInfo)
     steam_libs = []        # (entry, kind, arch)
     app_bundles = []
+    directories = []       # rel paths of kept directories
+    # Residue / .dSYM / DoNotShip directories are flagged once at
+    # their root but still walked: a whole-tree mapping would ship
+    # their contents, so the files inside must count toward the
+    # totals and pass through the size, duplicate and secret checks.
+    flagged_roots = []
+    # Normalize (and validate) once here as well as in config/CLI
+    # merging, so direct callers get the same pattern semantics.
+    ignore_patterns = _normalize_ignore_patterns(cfg["ignore"])
+
+    def in_flagged(rel):
+        return any(rel == root_rel or rel.startswith(root_rel + "/")
+                   for root_rel in flagged_roots)
 
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         dir_path = Path(dirpath)
         rel_dir = dir_path.relative_to(root).as_posix()
         if rel_dir == ".":
             rel_dir = ""
+        # Physical child count, before ignore/pruning decisions, so
+        # "empty" means the same thing whether the only child is an
+        # ignored file, an ignored folder or a flagged folder.
+        physical_children = len(dirnames) + len(filenames)
 
         # --- directory-level checks, pruning where appropriate ---
         kept_dirs = []
         for dirname in sorted(dirnames):
             rel = "%s/%s" % (rel_dir, dirname) if rel_dir else dirname
             full = dir_path / dirname
-            if _ignored(rel, dirname, cfg["ignore"]):
+            if _ignored(rel, dirname, ignore_patterns):
                 continue
             if os.path.islink(full):
                 report.add("SRD039", "info", rel,
@@ -1032,33 +1346,48 @@ def scan_build(build_dir, cfg, report):
                 continue
             _check_name_hazards(report, rel, dirname)
             low = dirname.lower()
+            flagged = None
             if _is_donotship_dir(dirname):
-                report.add("SRD010", "error", rel,
+                flagged = ("SRD010", "error",
                            "Unity 'do not ship' folder in the build",
                            "Move it out of the depot; it contains debug "
                            "information that must not reach players.")
-                continue
-            if low in RESIDUE_DIRS:
-                report.add("SRD011", "warning", rel,
+            elif low in RESIDUE_DIRS:
+                flagged = ("SRD011", "warning",
                            "development residue directory %r" % dirname,
-                           "Exclude version-control / cache folders from "
-                           "the depot.")
-                continue
-            if low.endswith(".dsym"):
-                report.add("SRD009", "warning", rel,
+                           "Exclude version-control, cache and editor "
+                           "folders from the depot.")
+            elif low.endswith(".dsym"):
+                flagged = ("SRD009", "warning",
                            "debug symbol bundle (.dSYM) in the build",
                            "Keep symbols for crash reports, but outside "
                            "the shipped depot.")
-                continue
-            if low.endswith(".app"):
+            if flagged is not None:
+                if not in_flagged(rel_dir):
+                    report.add(flagged[0], flagged[1], rel,
+                               flagged[2], flagged[3])
+                    flagged_roots.append(rel)
+            elif low.endswith(".app") and not in_flagged(rel_dir):
                 app_bundles.append(rel)
+            if not in_flagged(rel_dir):
+                directories.append(rel)
             kept_dirs.append(dirname)
         dirnames[:] = kept_dirs
 
         # Case-insensitive collisions within this directory.
+        # Ignored entries are excluded: dirnames was already pruned
+        # of ignored folders above, and ignored files must not
+        # collide either -- excluding both spellings (or one of
+        # them) is exactly how a user resolves this finding.
         seen = {}
-        for name in list(dirnames) + list(filenames):
-            key = name.lower()
+        visible_files = [
+            filename for filename in filenames
+            if not _ignored(
+                "%s/%s" % (rel_dir, filename) if rel_dir else filename,
+                filename, ignore_patterns)
+        ]
+        for name in list(dirnames) + visible_files:
+            key = unicodedata.normalize("NFC", name).casefold()
             if key in seen and seen[key] != name:
                 rel = "%s/%s" % (rel_dir, name) if rel_dir else name
                 report.add("SRD020", "error", rel,
@@ -1069,7 +1398,8 @@ def scan_build(build_dir, cfg, report):
             else:
                 seen[key] = name
 
-        if rel_dir and not dirnames and not filenames:
+        if rel_dir and physical_children == 0 \
+                and not in_flagged(rel_dir):
             report.add("SRD019", "info", rel_dir, "empty directory",
                        "Empty folders usually mean a mapping mistake; "
                        "remove or fill it.")
@@ -1077,7 +1407,7 @@ def scan_build(build_dir, cfg, report):
         # --- file-level checks ---
         for filename in sorted(filenames):
             rel = "%s/%s" % (rel_dir, filename) if rel_dir else filename
-            if _ignored(rel, filename, cfg["ignore"]):
+            if _ignored(rel, filename, ignore_patterns):
                 continue
             full = dir_path / filename
             if os.path.islink(full):
@@ -1100,13 +1430,17 @@ def scan_build(build_dir, cfg, report):
                            "regular files can ship to players.")
                 continue
             size = file_stat.st_size
-            entry = FileEntry(full, rel, filename, size)
+            entry = FileEntry(full, rel, filename, size,
+                              dev=file_stat.st_dev,
+                              ino=file_stat.st_ino,
+                              in_flagged_dir=in_flagged(rel_dir))
             entries.append(entry)
             report.files += 1
             report.total_bytes += size
             _check_file(report, cfg, entry, executables, pe_files, steam_libs)
 
     _check_executables(report, cfg, entries, executables, app_bundles)
+    _check_unity_data_pairs(report, entries, executables, directories)
     _check_steam_api(report, cfg, executables, steam_libs)
     _check_dll_dependencies(report, entries, pe_files, executables)
     if cfg.get("duplicates"):
@@ -1147,15 +1481,27 @@ def _check_file(report, cfg, entry, executables, pe_files, steam_libs):
                    "from the depot (Valve: 'You should not ship this "
                    "with your builds').")
 
-    if ext in DEBUG_SYMBOL_EXTS:
-        report.add("SRD009", "warning", rel,
-                   "debug symbol file (%s) in the build" % ext,
-                   "Keep symbols for crash reports, but outside the "
-                   "shipped depot.")
-    elif ext in RESIDUE_EXTS or low in RESIDUE_NAMES:
-        report.add("SRD011", "warning", rel,
-                   "development residue file in the build",
-                   "Exclude logs, dumps and OS junk files from the depot.")
+    # Inside a flagged residue / .dSYM / DoNotShip directory the
+    # folder finding already covers these categories; the size,
+    # secret and empty checks below still apply to every file.
+    if not entry.in_flagged_dir:
+        if _is_donotship_name(name):
+            report.add("SRD010", "error", rel,
+                       "Unity 'do not ship' file in the build",
+                       "Move it out of the depot; it contains debug "
+                       "information that must not reach players.")
+        elif _is_debug_symbol_file(name):
+            report.add("SRD009", "warning", rel,
+                       "debug symbol file in the build",
+                       "Keep symbols for crash reports, but outside "
+                       "the shipped depot.")
+        elif _is_residue_file(name):
+            report.add("SRD011", "warning", rel,
+                       "development residue file in the build",
+                       "Exclude logs, dumps, source/project files, "
+                       "archives and OS junk files from the depot; "
+                       "if it ships on purpose, add an ignore "
+                       "pattern.")
 
     if _is_secret_filename(name):
         report.add("SRD012", "error", rel,
@@ -1163,10 +1509,19 @@ def _check_file(report, cfg, entry, executables, pe_files, steam_libs):
                    "Remove it and rotate the credential if it was ever "
                    "uploaded; players receive everything in the depot.")
 
+    if _is_debug_crt_dll(name):
+        report.add("SRD061", "warning", rel,
+                   "debug C/C++ runtime DLL in the build",
+                   "This looks like a Debug build: the debug runtime "
+                   "only exists on machines with Visual Studio and "
+                   "must not be redistributed. Ship a Release build "
+                   "linked against the release runtime instead.")
+
     if entry.size == 0:
-        if ext in (".exe", ".dll"):
+        if ext in (".exe", ".dll", ".so", ".dylib") \
+                or ".so." in low:
             report.add("SRD018", "error", rel,
-                       "zero-byte %s file" % ext,
+                       "zero-byte %s file" % (ext or "shared library"),
                        "The file is empty and will fail to load; "
                        "re-export the build.")
         else:
@@ -1186,7 +1541,13 @@ def _check_file(report, cfg, entry, executables, pe_files, steam_libs):
                    "Ship a release build; if this is intentional, "
                    "rename it or add an ignore pattern.")
 
-    # Executable / library classification.
+    # Executable / library classification.  Binaries inside a
+    # flagged residue directory do not count: the folder is being
+    # told to leave the depot, so it cannot also be what satisfies
+    # the executable, Steam API or DLL-dependency requirements.
+    if entry.in_flagged_dir:
+        _scan_secret_content(report, entry)
+        return
     if ext in (".exe", ".dll"):
         info = parse_pe(entry.abspath)
         pe_files.append((entry, info))
@@ -1211,12 +1572,26 @@ def _check_file(report, cfg, entry, executables, pe_files, steam_libs):
         if sniffed is not None:
             kind, arch = sniffed
             executables.append((entry, kind, arch))
+            if kind == "macho" \
+                    and _macho_is_32bit_only(entry.abspath):
+                report.add("SRD063", "error", rel,
+                           "32-bit-only Mach-O executable",
+                           "Modern macOS cannot run 32-bit code at "
+                           "all; rebuild as 64-bit (x86_64 and/or "
+                           "arm64) before uploading.")
             if kind in ("elf", "macho") and os.name != "nt":
                 if not os.access(entry.abspath, os.X_OK):
                     report.add("SRD023", "warning", rel,
                                "executable has no execute permission bit",
                                "chmod +x it before uploading, or the "
                                "game will not launch on Linux/macOS.")
+    elif ext in (".dylib", ".bundle"):
+        if _macho_is_32bit_only(entry.abspath):
+            report.add("SRD063", "error", rel,
+                       "32-bit-only Mach-O library",
+                       "Modern macOS cannot load 32-bit code at "
+                       "all; rebuild the library as 64-bit "
+                       "(x86_64 and/or arm64) before uploading.")
 
     if low in STEAM_API_NAMES:
         sniffed = sniff_executable(entry.abspath)
@@ -1398,6 +1773,88 @@ def _app_bundle_has_executable(bundle_rel, entries):
     return False
 
 
+# Files whose presence next to an executable marks a Unity player
+# build, which always loads its content from "<name>_Data" beside
+# the executable of the same name.
+UNITY_MARKER_NAMES = {
+    "unityplayer.dll", "gameassembly.dll",
+    "unityplayer.so", "libunity.so",
+}
+
+
+def _check_unity_data_pairs(report, entries, executables, directories):
+    """Unity "<name>.exe" + "<name>_Data" pairing (SRD062).
+
+    A renamed executable (or a data folder copied from another
+    build) leaves the player unable to find its content.  Only
+    positive Unity evidence is judged: an orphan "*_Data" folder,
+    or Unity runtime files beside an executable with no matching
+    data folder.  A plain non-Unity executable with no data folder
+    is not flagged.
+    """
+    def parent_of(rel):
+        return rel.rsplit("/", 1)[0] if "/" in rel else ""
+
+    exe_stems = {}         # parent -> {stem_lower: (stem, entry)}
+    for entry, kind, _arch in executables:
+        if any(seg.lower().endswith(".app")
+               for seg in entry.rel.split("/")[:-1]):
+            continue  # macOS bundle layout is not "<name>_Data"
+        name = entry.name
+        low = name.lower()
+        if low.endswith(".exe"):
+            stem = name[:-4]
+        elif low.endswith(".x86_64"):
+            stem = name[:-7]
+        elif low.endswith(".x86"):
+            stem = name[:-4]
+        elif kind in ("elf", "macho"):
+            stem = name
+        else:
+            continue
+        exe_stems.setdefault(parent_of(entry.rel), {}) \
+            .setdefault(stem.lower(), (stem, entry))
+
+    data_dirs = {}         # parent -> [(stem_lower, rel, dirname)]
+    for rel in directories:
+        dirname = rel.rsplit("/", 1)[-1]
+        if dirname.lower().endswith("_data") and len(dirname) > 5:
+            data_dirs.setdefault(parent_of(rel), []).append(
+                (dirname[:-5].lower(), rel, dirname))
+
+    for parent, folders in sorted(data_dirs.items()):
+        stems = exe_stems.get(parent, {})
+        for stem, rel, dirname in folders:
+            if stem not in stems:
+                report.add(
+                    "SRD062", "warning", rel,
+                    "Unity data folder %r has no matching executable "
+                    "%r beside it" % (dirname, dirname[:-5] + ".exe"),
+                    "Unity loads content from the folder named after "
+                    "the executable; a renamed executable or a data "
+                    "folder from another build will not start. "
+                    "Rename one side so they match.")
+
+    markers = {}           # parent -> marker filename
+    for entry in entries:
+        if not entry.in_flagged_dir \
+                and entry.name.lower() in UNITY_MARKER_NAMES:
+            markers.setdefault(parent_of(entry.rel), entry.name)
+    for parent, marker in sorted(markers.items()):
+        if parent in data_dirs:
+            continue  # pairing already judged folder by folder
+        for stem, entry in sorted(exe_stems.get(parent, {}).values(),
+                                  key=lambda pair: pair[0].lower()):
+            report.add(
+                "SRD062", "warning", entry.rel,
+                "Unity runtime %r ships beside %r but no %r data "
+                "folder is present" % (marker, entry.name,
+                                       stem + "_Data"),
+                "A Unity player build needs its '<name>_Data' "
+                "folder next to the executable; check the export "
+                "and the depot mapping include it.")
+
+
 def _check_executables(report, cfg, entries, executables, app_bundles):
     valid_bundles = [b for b in app_bundles
                      if _app_bundle_has_executable(b, entries)]
@@ -1406,8 +1863,8 @@ def _check_executables(report, cfg, entries, executables, app_bundles):
                    "no executable found in the build",
                    "Expected a Windows .exe, a macOS .app bundle, or an "
                    "extensionless ELF/Mach-O binary.")
-    names = {e.name.lower() for e in entries}
-    rels = {e.rel.lower() for e in entries}
+    names = {e.name.lower() for e in entries if not e.in_flagged_dir}
+    rels = {e.rel.lower() for e in entries if not e.in_flagged_dir}
     for expected in cfg["expect_exe"]:
         if expected.lower() not in names and expected.lower() not in rels:
             report.add("SRD003", "error", expected,
@@ -1462,6 +1919,23 @@ def _check_dll_dependencies(report, entries, pe_files, executables=()):
         return "match" if info.machine == importer_machine else "mismatch"
 
     def check_one(entry, info, dll, delay):
+        if _is_debug_crt_dll(dll):
+            # A shipped copy is already reported as SRD061 at the
+            # file itself; only an unshipped import needs its own
+            # finding here (instead of a plain missing-DLL error,
+            # because shipping the debug runtime is not the fix).
+            base = dll.replace("\\", "/").rsplit("/", 1)[-1].lower()
+            if base not in shipped:
+                report.add(
+                    "SRD061", "warning", entry.rel,
+                    "%s imports the debug C/C++ runtime %s"
+                    % (entry.name, dll),
+                    "This looks like a Debug build: the debug "
+                    "runtime only exists on machines with Visual "
+                    "Studio and must not be redistributed. Ship a "
+                    "Release build linked against the release "
+                    "runtime instead.")
+            return
         if is_system_dll(dll):
             return
         norm = dll.replace("\\", "/").strip("/")
@@ -1555,13 +2029,34 @@ def _check_dll_dependencies(report, entries, pe_files, executables=()):
             seen.add(key)
             check_one(entry, info, dll, delay=True)
 
+# Duplicate detection is driven by wasted space, not just file
+# size: many copies of a sub-MiB file waste as much depot space as
+# one pair of large files.  Same-size grouping runs first, and only
+# groups whose potential waste clears the floor are hashed.
+DUPLICATE_MIN_SIZE = 64 * 1024
+DUPLICATE_MIN_WASTE = 512 * 1024
+
+
 def _check_duplicates(report, entries):
     by_size = {}
     for entry in entries:
-        if entry.size >= MIB:
+        if entry.size >= DUPLICATE_MIN_SIZE:
             by_size.setdefault(entry.size, []).append(entry)
     for size, group in sorted(by_size.items()):
-        if len(group) < 2:
+        # Hardlinks are one file with several names; they waste no
+        # extra space, so keep one representative per inode.
+        seen_inodes = set()
+        distinct = []
+        for entry in group:
+            if entry.ino is not None:
+                key = (entry.dev, entry.ino)
+                if key in seen_inodes:
+                    continue
+                seen_inodes.add(key)
+            distinct.append(entry)
+        group = distinct
+        if len(group) < 2 \
+                or size * (len(group) - 1) < DUPLICATE_MIN_WASTE:
             continue
         by_hash = {}
         for entry in group:
@@ -1582,7 +2077,8 @@ def _check_duplicates(report, entries):
                 continue
             by_hash.setdefault(digest.hexdigest(), []).append(entry)
         for dupes in by_hash.values():
-            if len(dupes) > 1:
+            if len(dupes) > 1 \
+                    and size * (len(dupes) - 1) >= DUPLICATE_MIN_WASTE:
                 wasted = size * (len(dupes) - 1)
                 report.add("SRD016", "warning", dupes[0].rel,
                            "%d identical copies (%.1f MiB wasted): %s" % (
@@ -1608,6 +2104,18 @@ ASSET_SPECS = {
     "hero": (3840, 1240),
     # logo is special: PNG, 1280 wide and/or 720 tall, transparent.
 }
+# Optional artwork: checked only when a file is present, so a
+# missing file never produces a missing-artwork error. The app
+# icon additionally has to be a JPG.
+OPTIONAL_ASSET_SPECS = {
+    "page_background": (1438, 810),
+    "bundle_header": (707, 232),
+    "app_icon": (184, 184),
+    "event_cover": (800, 450),
+    "event_header": (1920, 622),
+}
+ALL_ASSET_SPECS = dict(ASSET_SPECS)
+ALL_ASSET_SPECS.update(OPTIONAL_ASSET_SPECS)
 OLD_ASSET_SIZES = {
     "header": (460, 215),
     "small": (231, 87),
@@ -1618,6 +2126,33 @@ OLD_ASSET_SIZES = {
     "hero": (1920, 620),
 }
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
+ASSET_PREVIEW_SLOTS = (
+    "header", "small", "main", "vertical", "library_capsule",
+    "library_header", "hero", "logo", "screenshot",
+    "page_background", "bundle_header", "app_icon",
+    "event_cover", "event_header",
+)
+ASSET_PREVIEW_LABELS = {
+    "header": "Header capsule",
+    "small": "Small capsule",
+    "main": "Main capsule",
+    "vertical": "Vertical capsule",
+    "library_capsule": "Library capsule",
+    "library_header": "Library header",
+    "hero": "Library hero",
+    "logo": "Library logo",
+    "screenshot": "Screenshot",
+    "page_background": "Page background (optional)",
+    "bundle_header": "Bundle header (optional)",
+    "app_icon": "App icon (optional)",
+    "event_cover": "Event cover (optional)",
+    "event_header": "Event header (optional)",
+}
+# The HTML preview embeds original artwork, so cap both each file
+# and the raw-byte total (base64 adds about a third on top).
+ASSET_PREVIEW_MAX_FILE_BYTES = 5 * MIB
+ASSET_PREVIEW_MAX_TOTAL_BYTES = 20 * MIB
+ASSET_PREVIEW_MAX_SCREENSHOTS = 10
 TRAILER_EXTS = {".mp4", ".mov", ".wmv"}
 # Documents that merely mention the trailer (trailer_notes.txt,
 # trailer_script.docx) are not trailer containers.
@@ -3191,6 +3726,21 @@ def _classify_tokens(tokens):
         return "library_header"
     if "librarycapsule" in tokens or ("library", "capsule") in pairs:
         return "library_capsule"
+    # Optional slots first: their names contain generic words
+    # (header, background) that must not fall through to the
+    # required capsule slots below.
+    if "pagebackground" in tokens or ("page", "background") in pairs \
+            or ("store", "background") in pairs \
+            or "background" in tokens:
+        return "page_background"
+    if "bundleheader" in tokens or ("bundle", "header") in pairs:
+        return "bundle_header"
+    if "appicon" in tokens or ("app", "icon") in pairs:
+        return "app_icon"
+    if "eventcover" in tokens or ("event", "cover") in pairs:
+        return "event_cover"
+    if "eventheader" in tokens or ("event", "header") in pairs:
+        return "event_header"
     for keyword in ("hero", "logo", "vertical", "small", "main",
                     "header", "capsule"):
         if keyword in tokens:
@@ -3226,14 +3776,79 @@ def _file_digest(path):
     return digest.hexdigest()
 
 
+
+def _asset_preview_required(slot):
+    if slot == "logo":
+        return "1280 wide and/or 720 tall, transparent PNG"
+    if slot == "screenshot":
+        return "at least 1920x1080, 16:9, at least 5"
+    want_w, want_h = ALL_ASSET_SPECS[slot]
+    if slot in OPTIONAL_ASSET_SPECS:
+        suffix = ", JPG" if slot == "app_icon" else ""
+        return "optional; %dx%d%s when present" % (
+            want_w, want_h, suffix)
+    return "%dx%d" % (want_w, want_h)
+
+
+def _asset_preview_status(slot, info, size, ext):
+    """Short contact-sheet status mirroring the asset findings."""
+    problems = []
+    # No confirmed 5 MiB limit for the optional slots, so only
+    # the required artwork gets the size problem here.
+    if slot not in OPTIONAL_ASSET_SPECS and size > 5 * MIB:
+        problems.append("over 5 MiB")
+    ext_format = {".png": "png", ".jpg": "jpeg",
+                  ".jpeg": "jpeg"}.get(ext)
+    if slot == "app_icon" and info.format != "jpeg":
+        problems.append("not JPG")
+    elif slot not in OPTIONAL_ASSET_SPECS \
+            and info.format not in ("png", "jpeg"):
+        problems.append("format %s" % info.format)
+    elif ext_format is not None and ext_format != info.format:
+        problems.append("extension mismatch")
+    if slot == "screenshot":
+        if info.width < 1920 or info.height < 1080:
+            problems.append("below 1920x1080")
+        elif info.width * 9 != info.height * 16:
+            problems.append("not 16:9")
+    elif slot == "logo":
+        if info.format != "png":
+            problems.append("not PNG")
+        else:
+            if info.width != 1280 and info.height != 720:
+                problems.append("wrong size")
+            if not info.has_alpha:
+                problems.append("no transparency")
+    elif (info.width, info.height) != ALL_ASSET_SPECS[slot]:
+        problems.append("wrong size")
+    return "; ".join(problems) if problems else "OK"
+
+
+def _asset_preview_entry(slot, full, rel, size, info=None,
+                         status="OK", embed=True):
+    return {
+        "slot": slot,
+        "path": str(full),
+        "rel": rel,
+        "size": size,
+        "format": info.format if info is not None else None,
+        "width": info.width if info is not None else None,
+        "height": info.height if info is not None else None,
+        "status": status,
+        "embed": embed,
+    }
+
+
 def scan_assets(assets_dir, report):
     root = Path(assets_dir)
-    found = {slot: [] for slot in list(ASSET_SPECS) + ["logo", "screenshot"]}
+    found = {slot: [] for slot in
+             list(ALL_ASSET_SPECS) + ["logo", "screenshot"]}
     trailers = []
     screenshot_hashes = {}
     screenshot_bytes = 0
     description_gif_bytes = 0
     description_found = False
+    report.asset_preview = []
 
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         kept_dirs = []
@@ -3280,6 +3895,14 @@ def scan_assets(assets_dir, report):
                         "toward the required assets",
                         "Copy the artwork into the assets folder "
                         "instead of linking to it.")
+                    slot = classify_asset(
+                        filename, Path(rel).parts[:-1])
+                    if slot is not None:
+                        report.asset_preview.append(
+                            _asset_preview_entry(
+                                slot, full, rel, 0,
+                                status="symbolic link, not checked",
+                                embed=False))
                 continue
             try:
                 file_stat = os.lstat(full)
@@ -3332,6 +3955,13 @@ def scan_assets(assets_dir, report):
                         "Steam artwork must be PNG or JPG"
                         % (ext or "(no extension)"),
                         "Re-export as PNG or JPG.")
+                    slot = classify_asset(filename, parent_parts)
+                    if slot is not None:
+                        report.asset_preview.append(
+                            _asset_preview_entry(
+                                slot, full, rel, file_stat.st_size,
+                                status="unsupported format %s" % ext,
+                                embed=False))
                 continue
             slot = classify_asset(filename, parent_parts)
             size = file_stat.st_size
@@ -3340,10 +3970,12 @@ def scan_assets(assets_dir, report):
                            "image does not match a known Steam asset slot",
                            "Name artwork after its slot (header, small, "
                            "main, vertical, library_capsule, "
-                           "library_header, hero, logo, screenshot) so "
+                           "library_header, hero, logo, screenshot, "
+                           "page_background, bundle_header, app_icon, "
+                           "event_cover, event_header) so "
                            "it can be checked.")
                 continue
-            if size > 5 * MIB:
+            if slot not in OPTIONAL_ASSET_SPECS and size > 5 * MIB:
                 report.add("SRD030", "warning", rel,
                            "asset is %.1f MiB, over Steam's 5 MiB "
                            "artwork limit" % (size / MIB),
@@ -3354,22 +3986,38 @@ def scan_assets(assets_dir, report):
                 # required slot or the screenshot count.
                 report.add("SRD032", "warning", rel,
                            "cannot read image (corrupt, truncated "
-                           "or unsupported format); it does not "
-                           "count toward the required assets",
+                           "or unsupported format)"
+                           + ("; it does not count toward the "
+                              "required assets"
+                              if slot not in OPTIONAL_ASSET_SPECS
+                              else ""),
                            "Re-export as PNG or JPEG and check the file "
                            "opens in an image viewer.")
+                report.asset_preview.append(_asset_preview_entry(
+                    slot, full, rel, size,
+                    status="corrupt or unreadable", embed=False))
                 continue
             found[slot].append(rel)
+            preview_entry = _asset_preview_entry(
+                slot, full, rel, size, info=info,
+                status=_asset_preview_status(slot, info, size, ext))
+            report.asset_preview.append(preview_entry)
             ext_format = {".png": "png", ".jpg": "jpeg",
                           ".jpeg": "jpeg"}.get(ext)
-            if info.format not in ("png", "jpeg"):
+            if slot == "app_icon" and info.format != "jpeg":
+                report.add("SRD032", "warning", rel,
+                           "app icon format is %s; Steam app icons "
+                           "must be JPG" % info.format,
+                           "Re-export the app icon as JPG.")
+            elif slot not in OPTIONAL_ASSET_SPECS \
+                    and info.format not in ("png", "jpeg"):
                 if slot != "logo":  # logo already errors as SRD027
                     report.add("SRD032", "warning", rel,
                                "artwork format is %s; Steam capsules "
                                "and screenshots must be PNG or JPG"
                                % info.format,
                                "Re-export as PNG or JPG.")
-            elif ext_format != info.format:
+            elif ext_format is not None and ext_format != info.format:
                 report.add("SRD032", "warning", rel,
                            "file extension %s does not match its "
                            "%s contents" % (ext, info.format),
@@ -3387,6 +4035,10 @@ def scan_assets(assets_dir, report):
                                    "screenshots" % first,
                                    "Replace it with a different "
                                    "gameplay screenshot.")
+                        if preview_entry["status"] == "OK":
+                            preview_entry["status"] = "duplicate"
+                        else:
+                            preview_entry["status"] += "; duplicate"
                     else:
                         screenshot_hashes[digest] = rel
             _check_asset_size(report, slot, rel, info)
@@ -3457,7 +4109,7 @@ def _check_asset_size(report, slot, rel, info):
                        "Export with an alpha channel; the logo is "
                        "layered over the hero graphic.")
         return
-    want_w, want_h = ASSET_SPECS[slot]
+    want_w, want_h = ALL_ASSET_SPECS[slot]
     if (info.width, info.height) != (want_w, want_h):
         hint = "Resize to exactly %dx%d." % (want_w, want_h)
         if OLD_ASSET_SIZES.get(slot) == (info.width, info.height):
@@ -4201,6 +4853,20 @@ def _check_install_script(report, value, content_root, content_files,
                    % value,
                    "Add a FileMapping that includes the install "
                    "script in the depot.")
+    else:
+        # Steam looks for the script at the path named in the depot
+        # script, so a mapping that relocates it to another depot
+        # folder leaves Steam unable to find it where it expects.
+        dests = [dest for copies in depot.mapped.values()
+                 for src_rel, dest in copies if src_rel == rel]
+        if dests and _path_key(rel) not in {_path_key(d) for d in dests}:
+            report.add("SRD131", "warning", script_name,
+                       "InstallScript %r is mapped to %r in the depot "
+                       "instead of its own path"
+                       % (value, ", ".join(sorted(set(dests)))),
+                       "Map the install script to the same depot path "
+                       "the InstallScript key names; Steam looks for "
+                       "it there.")
     root, error, line = _read_vdf_file(Path(content_root) / rel)
     if error is not None:
         report.add("SRD132", "error", rel,
@@ -4227,22 +4893,153 @@ def _check_install_script(report, value, content_root, content_files,
             walk(child)
 
     walk(root)
+    if not root.is_section or not root.children:
+        report.add("SRD132", "warning", rel,
+                   "install script is empty and does nothing",
+                   "Add a 'Run Process' or 'Registry' section, or "
+                   "remove the InstallScript key.")
+        return
+    # Steam silently ignores sections it does not know, so a typo
+    # such as 'Run Proces' would otherwise pass as a clean script
+    # that installs nothing.  Registry subkeys are hive paths and
+    # value names, so only the top level is checked there.
+    for child in root.children:
+        if child.key.lower() not in ("run process", "registry"):
+            report.add("SRD137", "warning", rel,
+                       "unknown key %r in InstallScript (line %d); "
+                       "possible typo" % (child.key, child.line),
+                       "Steam only runs 'Run Process' and 'Registry' "
+                       "sections; check the spelling.")
     for run in root.named("Run Process"):
+        if run.conditional:
+            _report_conditional(report, run, "'Run Process'", rel)
+            continue
         if not run.is_section or run.scalar("Process 1") is None:
             report.add("SRD132", "error", rel,
                        "'Run Process' has no 'Process 1' entry",
                        "Process 1 is the required key naming the "
                        "installer to run.")
-            continue
-        values = " ".join(c.value for c in run.children
-                          if not c.is_section).lower()
-        if not re.search(r"(/|--?)(silent|quiet|verysilent)\b", values) \
-                and "/s" not in values.split():
-            report.add("SRD133", "warning", rel,
-                       "'Run Process' has no silent/quiet argument",
-                       "Install scripts run without user interaction; "
-                       "pass the installer's silent flag (for example "
-                       "/silent or /quiet).")
+            if not run.is_section:
+                continue
+        for child in run.children:
+            low = child.key.lower()
+            if low != "hasrunkey" and not re.fullmatch(
+                    r"(process|command) [0-9]+", low):
+                report.add("SRD137", "warning", rel,
+                           "unknown key %r in 'Run Process' "
+                           "(line %d); possible typo"
+                           % (child.key, child.line),
+                           "Expected 'Process N', 'Command N' or "
+                           "'HasRunKey'; Steam ignores other keys.")
+        processes = {}
+        commands = {}
+        for child in run.children:
+            match = re.fullmatch(r"(process|command) ([0-9]+)",
+                                 child.key.lower())
+            if match and not child.is_section:
+                target = processes if match.group(1) == "process" \
+                    else commands
+                target.setdefault(int(match.group(2)), child)
+        for number in sorted(processes):
+            node = processes[number]
+            if node.conditional:
+                _report_conditional(
+                    report, node, "'Process %d'" % number, rel)
+                continue
+            _check_install_process(report, rel, number, node.value,
+                                   content_files, depot)
+            command = commands.get(number)
+            command_text = command.value.lower() \
+                if command is not None else ""
+            if not re.search(
+                    r"(^|[\s\"'])(/|--?)"
+                    r"(silent|quiet|verysilent|passive|qn)\b",
+                    command_text) \
+                    and "/s" not in command_text.split():
+                report.add("SRD133", "warning", rel,
+                           "'Process %d' has no silent/quiet argument"
+                           % number,
+                           "Install scripts run without user "
+                           "interaction; pass the installer's silent "
+                           "flag in 'Command %d' (for example /silent, "
+                           "/quiet, /qn or /passive)." % number)
+
+
+# Windows system tools an install script may legitimately run from
+# the player's machine instead of shipping in the depot.
+_SYSTEM_PROCESS_NAMES = {
+    "cmd.exe", "cscript.exe", "dism.exe", "msiexec.exe", "net.exe",
+    "pnputil.exe", "powershell.exe", "reg.exe", "regsvr32.exe",
+    "robocopy.exe", "rundll32.exe", "sc.exe", "wscript.exe",
+    "xcopy.exe",
+}
+
+
+def _check_install_process(report, rel, number, value, content_files,
+                           depot):
+    """Verify a 'Process N' installer actually ships in the depot.
+
+    The path is resolved against the installed layout (the mapped
+    depot destinations), not the content root: a file that exists
+    locally but is excluded, unmapped, or mapped elsewhere will not
+    be at that path on the player's machine.
+    """
+    text = str(value).strip().strip('"').strip()
+    if not text:
+        report.add("SRD132", "error", rel,
+                   "'Process %d' is empty" % number,
+                   "Name the installer to run, for example "
+                   "%INSTALLDIR%\\\\redist\\\\setup.exe.")
+        return
+    path = text.replace("\\", "/")
+    match = re.match(r"(?i)%installdir%(/|$)", path)
+    if match:
+        path = path[match.end():]
+    elif "%" in path:
+        # Another environment variable (%WINDIR% and friends) names a
+        # file on the player's machine that cannot be checked here.
+        return
+    elif _is_absolute_vdf_path(text):
+        report.add("SRD132", "warning", rel,
+                   "'Process %d' path %r is outside the install "
+                   "directory and cannot be verified"
+                   % (number, value),
+                   "Ship the installer in the depot and name it with "
+                   "%INSTALLDIR% so it exists on player machines.")
+        return
+    while path.startswith("./"):
+        path = path[2:]
+    if not path or path == ".." or path.startswith("../") \
+            or "/../" in path:
+        report.add("SRD132", "error", rel,
+                   "'Process %d' path %r escapes the install "
+                   "directory" % (number, value),
+                   "The installer must live inside the install "
+                   "directory and ship in the depot.")
+        return
+    if "/" not in path and path.lower() in _SYSTEM_PROCESS_NAMES:
+        return
+    if _path_key(path) in depot.mapped:
+        return
+    actual = [candidate for candidate in content_files
+              if _path_key(candidate) == _path_key(path)]
+    if actual and actual[0] in depot.excluded:
+        reason = "is removed by a FileExclusion"
+    elif actual and actual[0] not in depot.sources:
+        reason = "is not matched by any FileMapping"
+    elif actual:
+        dests = sorted({dest for copies in depot.mapped.values()
+                        for src_rel, dest in copies
+                        if src_rel == actual[0]})
+        reason = "is mapped to %s in the depot instead" \
+            % ", ".join(dests)
+    else:
+        reason = "does not exist in the content root"
+    report.add("SRD131", "error", rel,
+               "'Process %d' installer %r %s, so it will not be at "
+               "that path after install" % (number, value, reason),
+               "Ship the installer in the depot at the path the "
+               "install script runs, or fix the Process path.")
 
 
 def _depot_has_executable(result, content_root):
@@ -4250,25 +5047,40 @@ def _depot_has_executable(result, content_root):
 
     Destination paths decide the .app bundle shape: a macOS executable
     only counts when it still lands directly in
-    ``<name>.app/Contents/MacOS/`` in the depot.  A .exe must really be
+    ``<name>.app/Contents/MacOS/`` in the depot, as a Mach-O binary
+    or an executable script with a shebang (a plain text file with
+    only the execute bit is not a launcher).  A .exe must really be
     a PE file; extensionless (or .x86/.x86_64) files must sniff as
-    ELF or Mach-O, matching the build-folder classification.
+    ELF or Mach-O, matching the build-folder classification.  A
+    binary landing inside a flagged residue / .dSYM / DoNotShip
+    folder does not count: that folder is being told to leave the
+    depot, so it cannot also satisfy the executable requirement.
     """
     for copies in result.mapped.values():
         for src_rel, dest in copies:
             path = Path(content_root) / src_rel
             segments = dest.split("/")
+            if any(_is_flagged_dir_segment(seg)
+                   for seg in segments[:-1]):
+                continue
             for index, segment in enumerate(segments[:-1]):
                 if segment.lower().endswith(".app") \
-                        and segments[index + 1:index + 3] == [
-                            "Contents", "MacOS"] \
+                        and [s.lower() for s in
+                             segments[index + 1:index + 3]] == [
+                            "contents", "macos"] \
                         and index + 3 == len(segments) - 1:
                     sniffed = sniff_executable(path)
-                    if sniffed is not None and sniffed[0] == "macho":
+                    if sniffed is not None and sniffed[0] == "macho" \
+                            and not _macho_is_32bit_only(path):
                         return True
                     if os.name != "nt" and _is_regular_file(path) \
                             and os.access(path, os.X_OK):
-                        return True
+                        try:
+                            with open(path, "rb") as fh:
+                                if fh.read(2) == b"#!":
+                                    return True
+                        except OSError:
+                            pass
             name = segments[-1]
             low = name.lower()
             ext = os.path.splitext(low)[1]
@@ -4283,7 +5095,10 @@ def _depot_has_executable(result, content_root):
                     return True
             elif ext == "" or low.endswith((".x86_64", ".x86")):
                 sniffed = sniff_executable(path)
-                if sniffed is not None and sniffed[0] in ("elf", "macho"):
+                if sniffed is not None and sniffed[0] == "elf":
+                    return True
+                if sniffed is not None and sniffed[0] == "macho" \
+                        and not _macho_is_32bit_only(path):
                     return True
     return False
 
@@ -4293,9 +5108,16 @@ def _check_depot_final_set(report, result, depot_id, script_name,
     """Deeper checks over the files that will actually ship.
 
     Runs per depot over the unique mapped sources, so a file excluded
-    by FileExclusion is never flagged here.  Content scanning is
-    opt-in (--scan-content) because reading every mapped file can be
-    slow on a large depot.
+    by FileExclusion is never flagged here and a source copied to
+    several destinations is reported once per code, not once per
+    copy.  Judgement uses the destination paths -- what players
+    actually receive -- so relocating a file into a .git, DoNotShip,
+    .env or .pdb folder is still caught, while residue relocated to
+    a clean destination is not a false warning.  Dangerous source
+    names (steam_appid.txt, secrets, symbols, DoNotShip content)
+    still count when renamed, because the content ships either way.
+    Content scanning is opt-in (--scan-content) because reading
+    every mapped file can be slow on a large depot.
     """
     if not result.mapped:
         return
@@ -4306,41 +5128,139 @@ def _check_depot_final_set(report, result, depot_id, script_name,
                    "Fine for a content-only depot; otherwise check "
                    "the FileMapping patterns and exclusions so the "
                    "game binary ships.")
-    sources = sorted(result.sources)
-    for src_rel in sources:
-        name = src_rel.rsplit("/", 1)[-1]
+    dests_by_source = {}
+    for copies in result.mapped.values():
+        for src_rel, dest in copies:
+            dests_by_source.setdefault(src_rel, []).append(dest)
+    for src_rel in sorted(result.sources):
+        dests = dests_by_source.get(src_rel, [])
+        # A backslash inside a source filename is a separator in
+        # the depot, so split it the same way for source checks.
+        src_segments = src_rel.replace("\\", "/").split("/")
+        name = src_segments[-1]
         low = name.lower()
         ext = os.path.splitext(low)[1]
-        segments = src_rel.split("/")
-        if ext in RESIDUE_EXTS or low in RESIDUE_NAMES or any(
-                seg.lower() in RESIDUE_DIRS for seg in segments[:-1]):
+        dest_segments = [dest.split("/") for dest in dests]
+        dest_names = [segs[-1] for segs in dest_segments]
+        dest_exts = {os.path.splitext(n.lower())[1]
+                     for n in dest_names}
+        path = Path(result.content_root) / src_rel
+        is_link = os.path.islink(path)
+        is_regular = _is_regular_file(path)
+        if is_link or not is_regular:
+            report.add("SRD043", "warning", src_rel,
+                       "%s is mapped into depot %s; only regular "
+                       "files can ship to players"
+                       % ("symbolic link" if is_link
+                          else "special file (FIFO, socket or device)",
+                          depot_id),
+                       "Replace it with the real file contents; "
+                       "SteamPipe cannot upload links or special "
+                       "files as game content.")
+        if any(seg.lower() == "steam_appid.txt"
+               for seg in src_segments) or any(
+                seg.lower() == "steam_appid.txt"
+                for segs in dest_segments for seg in segs):
+            report.add("SRD126", "error", src_rel,
+                       "steam_appid.txt is mapped into depot %s"
+                       % depot_id,
+                       "It overrides the App ID Steam provides. "
+                       "Exclude it with a FileExclusion.")
+        if low.endswith(".pdb") or any(
+                seg.lower().endswith(".pdb")
+                for segs in dest_segments for seg in segs):
+            report.add("SRD127", "warning", src_rel,
+                       "debug symbol file is mapped into depot %s"
+                       % depot_id,
+                       "Exclude *.pdb from the depot; keep symbols "
+                       "for crash reports elsewhere.")
+        if any(_is_secret_filename(seg) for seg in src_segments) \
+                or any(_is_secret_filename(seg)
+                       for segs in dest_segments for seg in segs):
+            report.add("SRD128", "error", src_rel,
+                       "secret / credential file is mapped into "
+                       "depot %s" % depot_id,
+                       "Remove it from the content root and rotate "
+                       "the credential; players receive everything "
+                       "in the depot.")
+        if any(_is_donotship_dir(seg) for seg in src_segments) \
+                or any(_is_donotship_dir(seg)
+                       for segs in dest_segments for seg in segs):
+            report.add("SRD129", "error", src_rel,
+                       "Unity 'do not ship' content "
+                       "is mapped into depot %s" % depot_id,
+                       "Exclude the DoNotShip folder from the "
+                       "depot.")
+        if any(_is_debug_crt_dll(seg) for seg in src_segments) \
+                or any(_is_debug_crt_dll(seg)
+                       for segs in dest_segments for seg in segs):
+            report.add("SRD061", "warning", src_rel,
+                       "debug C/C++ runtime DLL is mapped into "
+                       "depot %s" % depot_id,
+                       "This looks like a Debug build: the debug "
+                       "runtime only exists on machines with Visual "
+                       "Studio and must not be redistributed. Ship "
+                       "a Release build instead.")
+        if is_regular and (ext in ("", ".dylib", ".bundle")
+                           or dest_exts.intersection(
+                               ("", ".dylib", ".bundle"))) \
+                and _macho_is_32bit_only(path):
+            report.add("SRD063", "error", src_rel,
+                       "32-bit-only Mach-O binary is mapped into "
+                       "depot %s" % depot_id,
+                       "Modern macOS cannot run 32-bit code at "
+                       "all; rebuild as 64-bit (x86_64 and/or "
+                       "arm64) before uploading.")
+        if is_regular and content_files[src_rel][1] == 0 \
+                and ext not in (".exe", ".dll") \
+                and not dest_exts.intersection((".exe", ".dll")):
+            report.add("SRD017", "warning", src_rel,
+                       "empty file is mapped into depot %s" % depot_id,
+                       "Remove it or check the export step that "
+                       "produced it.")
+        if any(_is_residue_file(dest_name)
+               or any(seg.lower() in RESIDUE_DIRS
+                      for seg in segs[:-1])
+               for dest_name, segs in zip(dest_names,
+                                          dest_segments)):
             report.add("SRD144", "warning", src_rel,
                        "development residue file is mapped into "
                        "depot %s" % depot_id,
-                       "Exclude logs, dumps, OS junk and "
-                       "version-control/cache folders from the depot.")
-        if ext in (".ilk", ".debug") or any(
-                seg.lower().endswith(".dsym") for seg in segments):
+                       "Exclude logs, dumps, source/project files, "
+                       "archives, OS junk and version-control/cache "
+                       "folders from the depot.")
+        # Plain .pdb already gets SRD127 above; other symbol files
+        # and .dSYM segments count from source or destination.
+        if ((_is_debug_symbol_file(name)
+                and not low.endswith(".pdb"))
+                or any(_is_debug_symbol_file(dest_name)
+                       and not dest_name.lower().endswith(".pdb")
+                       for dest_name in dest_names)
+                or any(seg.lower().endswith(".dsym")
+                       for seg in src_segments)
+                or any(seg.lower().endswith(".dsym")
+                       for segs in dest_segments for seg in segs)):
             report.add("SRD145", "warning", src_rel,
                        "debug symbol file is mapped into depot %s"
                        % depot_id,
                        "Exclude debug symbols from the depot; keep "
                        "them for crash reports elsewhere.")
-        if ext in (".exe", ".dll"):
-            info = parse_pe(Path(result.content_root) / src_rel)
+        pe_exts = {e for e in dest_exts | {ext}
+                   if e in (".exe", ".dll")}
+        if pe_exts and is_regular:
+            info = parse_pe(path)
             if info.error or info.import_error:
                 report.add("SRD146", "warning", src_rel,
                            "mapped %s in depot %s cannot be parsed "
                            "as a PE file: %s"
-                           % (ext, depot_id,
+                           % (sorted(pe_exts)[0], depot_id,
                               info.error or info.import_error),
                            "The binary may be corrupt or not a real "
                            "Windows executable; re-export it before "
                            "uploading.")
-        if scan_content:
+        if scan_content and is_regular:
             size = content_files[src_rel][1]
-            entry = FileEntry(Path(result.content_root) / src_rel,
-                              src_rel, name, size)
+            entry = FileEntry(path, src_rel, name, size)
             _scan_secret_content(report, entry, code="SRD141",
                                  partial_code="SRD142",
                                  depot_id=depot_id)
@@ -4672,69 +5592,115 @@ def _check_depot(report, depot_node, depot_id, script_name, script_dir,
                        "Depot paths land on Windows filesystems; "
                        "rename the file or folder to a portable "
                        "name.")
-        for src_rel, dest in copies:
-            name = src_rel.rsplit("/", 1)[-1]
-            if name.lower() == "steam_appid.txt":
-                report.add("SRD126", "error", src_rel,
-                           "steam_appid.txt is mapped into depot %s"
-                           % depot_id,
-                           "It overrides the App ID Steam provides. "
-                           "Exclude it with a FileExclusion.")
-            if name.lower().endswith(".pdb"):
-                report.add("SRD127", "warning", src_rel,
-                           "debug symbol file %r is mapped into "
-                           "depot %s" % (name, depot_id),
-                           "Exclude *.pdb from the depot; keep symbols "
-                           "for crash reports elsewhere.")
-            if _is_secret_filename(name):
-                report.add("SRD128", "error", src_rel,
-                           "secret / credential file is mapped into "
-                           "depot %s" % depot_id,
-                           "Remove it from the content root and rotate "
-                           "the credential; players receive everything "
-                           "in the depot.")
-            if any(_is_donotship_dir(seg)
-                   for seg in src_rel.split("/")[:-1]):
-                report.add("SRD129", "error", src_rel,
-                           "file inside a Unity 'do not ship' folder "
-                           "is mapped into depot %s" % depot_id,
-                           "Exclude the DoNotShip folder from the "
-                           "depot.")
-
     _check_depot_final_set(report, result, depot_id, script_name,
                            content_files, scan_content)
 
     # --- FileProperties ----------------------------------------------
     for props in depot_node.named("FileProperties"):
+        if props.conditional:
+            # A conditional entry may not apply on this platform, so
+            # its Attributes/LocalPath are not unconditional facts.
+            _report_conditional(report, props, "FileProperties",
+                                script_name)
+            continue
         if not props.is_section:
+            report.add("SRD135", "error", script_name,
+                       "FileProperties at line %d is a value %r, "
+                       "expected a section with LocalPath and "
+                       "Attributes" % (props.line, props.value),
+                       "Write FileProperties as a section, e.g. "
+                       "\"FileProperties\" { \"LocalPath\" \"save.dat\" "
+                       "\"Attributes\" \"userconfig\" }.")
             continue
         _check_unknown_keys(report, props, FILE_PROPERTIES_KEYS,
                             "FileProperties", script_name)
-        _check_duplicate_scalars(report, props, "FileProperties",
-                                 script_name)
-        attributes = props.scalar("Attributes")
-        values = []
-        if attributes is not None:
-            values = [v for v in re.split(r"[,;\s]+", attributes.strip())
-                      if v]
-        bad = [v for v in values
-               if v.lower() not in ("userconfig", "versionedconfig")]
-        if attributes is None or bad:
+        for child in props.children:
+            if child.conditional:
+                _report_conditional(
+                    report, child,
+                    "FileProperties %s" % child.key, script_name)
+        # Duplicate warnings apply to the unconditional values that
+        # are actually checked; conditional variants are reported
+        # above instead of being treated as plain duplicates.
+        unconditional = VDFNode(
+            props.key, None,
+            [c for c in props.children if not c.conditional],
+            props.line)
+        _check_duplicate_scalars(report, unconditional,
+                                 "FileProperties", script_name)
+
+        def unconditional_node(name):
+            return next((c for c in props.named(name)
+                         if not c.conditional), None)
+
+        def has_conditional(name):
+            return any(c.conditional for c in props.named(name))
+
+        attributes_node = unconditional_node("Attributes")
+        if attributes_node is None:
+            if not has_conditional("Attributes"):
+                report.add("SRD135", "error", script_name,
+                           "FileProperties at line %d has no "
+                           "Attributes" % props.line,
+                           "Set Attributes to userconfig or "
+                           "versionedconfig.")
+        elif attributes_node.is_section:
             report.add("SRD135", "error", script_name,
-                       "FileProperties Attributes %r is not "
-                       "userconfig or versionedconfig" % attributes,
-                       "Those are the only Attributes values "
-                       "SteamPipe understands.")
-        target = props.scalar("LocalPath")
-        if target is not None:
-            target_norm = _normalise_vdf_path(target).casefold()
-            hit = any(
-                fnmatch.fnmatchcase(src.casefold(), target_norm)
-                or fnmatch.fnmatchcase(
-                    src.rsplit("/", 1)[-1].casefold(), target_norm)
-                for src in result.sources
-            ) or any(fnmatch.fnmatchcase(dest_key, target_norm)
-                     for dest_key in result.mapped)
+                       "FileProperties Attributes at line %d is a "
+                       "section, expected userconfig or "
+                       "versionedconfig" % attributes_node.line,
+                       "Write Attributes as a plain value pair.")
+        else:
+            attributes = attributes_node.value
+            values = [v for v in re.split(r"[,;\s]+",
+                                           attributes.strip()) if v]
+            bad = [v for v in values
+                   if v.lower() not in ("userconfig",
+                                        "versionedconfig")]
+            if not values or bad:
+                report.add("SRD135", "error", script_name,
+                           "FileProperties Attributes %r is not "
+                           "userconfig or versionedconfig" % attributes,
+                           "Those are the only Attributes values "
+                           "SteamPipe understands.")
+
+        target_node = unconditional_node("LocalPath")
+        if target_node is None:
+            if not has_conditional("LocalPath"):
+                report.add("SRD136", "error", script_name,
+                           "FileProperties at line %d has no "
+                           "LocalPath" % props.line,
+                           "Name the depot file the Attributes "
+                           "apply to.")
+        elif target_node.is_section:
+            report.add("SRD136", "error", script_name,
+                       "FileProperties LocalPath at line %d is a "
+                       "section, expected a file path"
+                       % target_node.line,
+                       "Write LocalPath as a plain value pair.")
+        elif not target_node.value.strip():
+            report.add("SRD136", "error", script_name,
+                       "FileProperties LocalPath at line %d is empty"
+                       % target_node.line,
+                       "Name the depot file the Attributes apply to.")
+        else:
+            target = target_node.value
+            # Segment-wise matching: 'settings.ini' does not reach
+            # config/settings.ini and 'config/*.ini' does not reach
+            # config/sub/deep.ini ('**' spans depths explicitly).
+            # _pattern_segments also collapses '//' and './'.
+            target_segments = [
+                unicodedata.normalize("NFC", seg)
+                for seg in _pattern_segments(target)]
+            candidates = list(result.sources) + list(result.mapped)
+            hit = bool(target_segments) \
+                and not _is_absolute_vdf_path(target) \
+                and any(
+                    _segments_match(
+                        target_segments,
+                        unicodedata.normalize("NFC", candidate)
+                        .split("/"))
+                    for candidate in candidates)
             if not hit:
                 report.add("SRD136", "warning", script_name,
                            "FileProperties LocalPath %r is not in the "
@@ -4743,9 +5709,23 @@ def _check_depot(report, depot_node, depot_id, script_name, script_dir,
                            "the path against the FileMapping results.")
 
     # --- InstallScript -------------------------------------------------
-    install = depot_node.scalar("InstallScript")
-    if install is not None:
-        _check_install_script(report, install, content_root,
+    for install_node in depot_node.named("InstallScript"):
+        if install_node.conditional:
+            # Whether the script applies depends on the build
+            # machine; do not treat a conditional path as a fact
+            # (a missing file here may be correct on other
+            # platforms), matching conditional mappings/exclusions.
+            _report_conditional(report, install_node, "InstallScript",
+                                script_name)
+            continue
+        if install_node.is_section:
+            report.add("SRD132", "error", script_name,
+                       "InstallScript at line %d is a section, "
+                       "expected a file path" % install_node.line,
+                       "Write the install script path as a plain "
+                       "\"InstallScript\" \"installscript.vdf\" pair.")
+            continue
+        _check_install_script(report, install_node.value, content_root,
                               content_files, result, script_name)
     return result
 
@@ -5236,9 +6216,9 @@ RULE_DESCRIPTIONS = {
     "SRD013": "Secret pattern found in file contents",
     "SRD014": "Single file exceeds the size budget",
     "SRD015": "Whole build exceeds the size budget",
-    "SRD016": "Duplicate large files waste depot space",
+    "SRD016": "Duplicate files waste depot space",
     "SRD017": "Empty file in the build",
-    "SRD018": "Zero-byte executable or DLL",
+    "SRD018": "Zero-byte executable or shared library",
     "SRD019": "Empty directory in the build",
     "SRD020": "Filenames differ only by case",
     "SRD021": "Windows reserved filename",
@@ -5281,6 +6261,9 @@ RULE_DESCRIPTIONS = {
     "SRD058": "Description animation exceeds 12 seconds",
     "SRD059": "Screenshots plus description GIFs total 15 MB or more",
     "SRD060": "Description asset metadata could not be parsed",
+    "SRD061": "Debug C/C++ runtime DLL (Debug build)",
+    "SRD062": "Unity executable / _Data folder pairing is broken",
+    "SRD063": "32-bit-only Mach-O binary cannot run on modern macOS",
     "SRD100": "SteamPipe script could not be parsed",
     "SRD101": "SteamPipe script root key is wrong",
     "SRD102": "AppID is missing or invalid",
@@ -5545,6 +6528,176 @@ def _html_findings_table(findings, caption="Findings"):
         % (html.escape(caption), "".join(rows)))
 
 
+
+def _asset_preview_data_uri(entry, budget):
+    """Return (data_uri, omitted_reason, bytes_used).
+
+    Only PNG/JPG artwork is embedded, decided by the parsed
+    format (never the extension), and the file is revalidated as
+    a regular non-link file whose magic bytes still match that
+    format, so a swapped file cannot smuggle another type in.
+    """
+    if not entry.get("embed"):
+        return None, entry.get("status") or "not embedded", 0
+    fmt = entry.get("format")
+    if fmt not in ("png", "jpeg"):
+        return None, "preview embeds PNG/JPG only", 0
+    size = entry.get("size") or 0
+    if size > ASSET_PREVIEW_MAX_FILE_BYTES:
+        return None, "over the %.0f MiB per-file preview cap" % (
+            ASSET_PREVIEW_MAX_FILE_BYTES / MIB), 0
+    if size > budget:
+        return None, "over the %.0f MiB total preview cap" % (
+            ASSET_PREVIEW_MAX_TOTAL_BYTES / MIB), 0
+    path = entry.get("path") or ""
+    if os.path.islink(path) or not _is_regular_file(path):
+        return None, "not a regular file", 0
+    try:
+        if os.path.getsize(path) != size:
+            return None, "file changed since the scan", 0
+        with open(path, "rb") as fh:
+            data = fh.read(ASSET_PREVIEW_MAX_FILE_BYTES + 1)
+    except OSError:
+        return None, "cannot read file", 0
+    if len(data) != size:
+        return None, "file changed since the scan", 0
+    magic_ok = (
+        (fmt == "png" and data[:8] == b"\x89PNG\r\n\x1a\n")
+        or (fmt == "jpeg" and data[:2] == b"\xff\xd8"))
+    if not magic_ok:
+        return None, "contents do not match the scanned format", 0
+    mime = "image/png" if fmt == "png" else "image/jpeg"
+    uri = "data:%s;base64,%s" % (
+        mime, base64.b64encode(data).decode("ascii"))
+    return uri, None, len(data)
+
+
+def _asset_preview_frame(slot, entry, data_uri, omitted):
+    label = ASSET_PREVIEW_LABELS[slot]
+    rel = entry["rel"] if entry else ""
+    alt = "%s preview: %s" % (label, rel) if rel else label
+    if slot == "logo":
+        want_w, want_h = 1280, 720
+    elif slot == "screenshot":
+        want_w, want_h = 1920, 1080
+    else:
+        want_w, want_h = ALL_ASSET_SPECS[slot]
+    ratio = "aspect-ratio: %d / %d;" % (want_w, want_h)
+    checker = " asset-checkerboard" if slot == "logo" else ""
+    if data_uri is None:
+        text = omitted or "missing"
+        return ('<div class="asset-frame asset-missing%s" style="%s">'
+                "<span>%s</span></div>"
+                % (checker, ratio, html.escape(text)))
+    if slot == "small":
+        # One embedded copy, shown at the original size and at
+        # Steam's auto-generated 184x69 and 120x45 sizes so logo
+        # legibility at list size can be judged.
+        return (
+            '<div class="asset-small-sizes" style="--asset-preview:'
+            "url(%s)\">" 
+            '<div class="asset-frame" style="%s" role="img" '
+            'aria-label="%s"></div>'
+            '<div class="asset-small-row">'
+            '<div class="asset-small-184" role="img" '
+            'aria-label="%s at 184x69"></div>'
+            '<span>184x69</span></div>'
+            '<div class="asset-small-row">'
+            '<div class="asset-small-120" role="img" '
+            'aria-label="%s at 120x45"></div>'
+            "<span>120x45</span></div></div>"
+            % (html.escape(data_uri, quote=True), ratio,
+               html.escape(alt, quote=True),
+               html.escape(alt, quote=True),
+               html.escape(alt, quote=True)))
+    return ('<div class="asset-frame%s" style="%s">'
+            '<img src="%s" alt="%s" loading="lazy" '
+            'decoding="async"></div>'
+            % (checker, ratio, html.escape(data_uri, quote=True),
+               html.escape(alt, quote=True)))
+
+
+def _html_asset_preview(report):
+    """Artwork contact sheet, or "" when no assets were scanned."""
+    inventory = report.asset_preview
+    if inventory is None:
+        return ""
+    by_slot = {slot: [] for slot in ASSET_PREVIEW_SLOTS}
+    for entry in inventory:
+        if entry.get("slot") in by_slot:
+            by_slot[entry["slot"]].append(entry)
+    budget = ASSET_PREVIEW_MAX_TOTAL_BYTES
+    cards = []
+    for slot in ASSET_PREVIEW_SLOTS:
+        label = ASSET_PREVIEW_LABELS[slot]
+        entries = by_slot[slot]
+        if slot == "screenshot":
+            shown = entries[:ASSET_PREVIEW_MAX_SCREENSHOTS]
+            hidden = len(entries) - len(shown)
+        else:
+            shown, hidden = entries, 0
+        if not shown:
+            if slot in OPTIONAL_ASSET_SPECS:
+                continue  # optional: no missing card
+            cards.append(
+                '<article class="asset-card asset-card-missing">'
+                "<h3>%s</h3>%s"
+                '<p class="asset-status asset-status-bad">Missing</p>'
+                '<p class="asset-meta">Required: %s</p></article>'
+                % (html.escape(label),
+                   _asset_preview_frame(slot, None, None, "missing"),
+                   html.escape(_asset_preview_required(slot))))
+            continue
+        for entry in shown:
+            data_uri, omitted, used = _asset_preview_data_uri(
+                entry, budget)
+            budget -= used
+            status = entry.get("status") or "OK"
+            status_class = ("asset-status-ok" if status == "OK"
+                            else "asset-status-bad")
+            if entry.get("width") and entry.get("height"):
+                actual = "%dx%d" % (entry["width"], entry["height"])
+            else:
+                actual = "unknown size"
+            size_text = ("%.2f MiB" % (entry["size"] / MIB)
+                         if entry.get("size") else "unknown size")
+            meta = "%s, %s, %s; required: %s" % (
+                actual, entry.get("format") or "unknown format",
+                size_text, _asset_preview_required(slot))
+            omitted_note = ""
+            if data_uri is None and omitted:
+                omitted_note = (
+                    '<p class="asset-omitted">Preview omitted: %s</p>'
+                    % html.escape(omitted))
+            cards.append(
+                '<article class="asset-card"><h3>%s</h3>%s'
+                '<p class="asset-file"><code>%s</code></p>'
+                '<p class="asset-status %s">%s</p>'
+                '<p class="asset-meta">%s</p>%s</article>'
+                % (html.escape(label),
+                   _asset_preview_frame(slot, entry, data_uri,
+                                        omitted),
+                   html.escape(entry.get("rel") or "-"),
+                   status_class, html.escape(status),
+                   html.escape(meta), omitted_note))
+        if hidden:
+            cards.append(
+                '<article class="asset-card"><h3>%s</h3>'
+                '<p class="asset-meta">%d more screenshot(s) not '
+                "shown in the preview.</p></article>"
+                % (html.escape(label), hidden))
+    return (
+        '<section class="asset-preview"><h2>Artwork preview</h2>'
+        '<p class="asset-note">Contact sheet of the scanned '
+        "artwork at the required aspect ratios. The preview "
+        "embeds the original PNG/JPG files (up to %.0f MiB each, "
+        "%.0f MiB total), so treat this report like the artwork "
+        "itself when sharing it.</p>"
+        '<div class="asset-grid">%s</div></section>'
+        % (ASSET_PREVIEW_MAX_FILE_BYTES / MIB,
+           ASSET_PREVIEW_MAX_TOTAL_BYTES / MIB, "".join(cards)))
+
+
 def render_html(report, fail_on):
     """Standalone HTML report; no external resources.
 
@@ -5615,6 +6768,49 @@ code { font-family: ui-monospace, Consolas, monospace;
 .badge.warning { background: #f9ab00; color: #1a1a1a; }
 .badge.info { background: #0b57d0; color: #ffffff; }
 details { margin-top: 1.5rem; }
+.asset-preview { margin: 1.5rem 0; }
+.asset-note { color: #555555; max-width: 60rem; }
+.asset-grid { display: grid; gap: 1rem;
+  grid-template-columns: repeat(auto-fill, minmax(16rem, 1fr)); }
+.asset-card { border: 1px solid #cccccc; border-radius: 0.5rem;
+  padding: 0.75rem; min-width: 0; }
+.asset-card h3 { margin: 0 0 0.5rem; font-size: 1rem; }
+.asset-frame { border: 1px solid #cccccc; background: #f0f0f0;
+  display: flex; align-items: center; justify-content: center;
+  overflow: hidden; width: 100%%; }
+.asset-frame img { width: 100%%; height: 100%%;
+  object-fit: contain; display: block; }
+.asset-missing { color: #555555; text-align: center;
+  border-style: dashed; padding: 0.5rem; box-sizing: border-box; }
+.asset-checkerboard {
+  background-color: #ffffff;
+  background-image:
+    linear-gradient(45deg, #cccccc 25%%, transparent 25%%),
+    linear-gradient(-45deg, #cccccc 25%%, transparent 25%%),
+    linear-gradient(45deg, transparent 75%%, #cccccc 75%%),
+    linear-gradient(-45deg, transparent 75%%, #cccccc 75%%);
+  background-size: 16px 16px;
+  background-position: 0 0, 0 8px, 8px -8px, -8px 0; }
+.asset-small-sizes .asset-frame {
+  background-image: var(--asset-preview);
+  background-size: contain; background-repeat: no-repeat;
+  background-position: center; }
+.asset-small-row { display: flex; align-items: center;
+  gap: 0.5rem; margin-top: 0.5rem; color: #555555;
+  font-size: 0.85rem; }
+.asset-small-184, .asset-small-120 {
+  background-image: var(--asset-preview);
+  background-size: contain; background-repeat: no-repeat;
+  background-position: center; border: 1px solid #cccccc;
+  flex: none; }
+.asset-small-184 { width: 184px; height: 69px; }
+.asset-small-120 { width: 120px; height: 45px; }
+.asset-file { overflow-wrap: anywhere; margin: 0.5rem 0 0; }
+.asset-status { font-weight: 600; margin: 0.25rem 0; }
+.asset-status-ok { color: #146c2e; }
+.asset-status-bad { color: #b3261e; }
+.asset-meta, .asset-omitted { color: #555555; margin: 0.25rem 0;
+  overflow-wrap: anywhere; }
 summary { cursor: pointer; font-weight: 600; }
 @media (prefers-color-scheme: dark) {
   body { background: #121212; color: #e8e8e8; }
@@ -5624,6 +6820,14 @@ summary { cursor: pointer; font-weight: 600; }
   .badge.error { background: #f2b8b5; color: #601410; }
   .badge.warning { background: #fdd663; color: #4a3800; }
   .badge.info { background: #a8c7fa; color: #062e6f; }
+  .asset-note, .asset-meta, .asset-omitted, .asset-missing,
+  .asset-small-row { color: #aaaaaa; }
+  .asset-card, .asset-frame, .asset-small-184,
+  .asset-small-120 { border-color: #444444; }
+  .asset-frame { background-color: #2a2a2a; }
+  .asset-checkerboard { background-color: #2a2a2a; }
+  .asset-status-ok { color: #7ee2a0; }
+  .asset-status-bad { color: #f2b8b5; }
 }
 </style>
 </head>
@@ -5631,6 +6835,7 @@ summary { cursor: pointer; font-weight: 600; }
 <h1>%s</h1>
 <p class="target">%s: <code>%s</code></p>
 <dl class="summary">%s</dl>
+%s
 <h2>Findings (%d)</h2>
 %s
 %s
@@ -5641,6 +6846,7 @@ summary { cursor: pointer; font-weight: 600; }
         html.escape(report.label),
         html.escape(report.build_dir),
         summary,
+        _html_asset_preview(report),
         len(report.findings),
         _html_findings_table(report.findings),
         suppressed,
@@ -5910,6 +7116,21 @@ def _add_baseline_args(parser):
                              "file, with a note on stderr)")
 
 
+EXIT_CODE_HELP = (
+    "exit codes: 0 = pass, 1 = findings meet the --fail-on threshold, "
+    "2 = usage or input/output error")
+
+
+def _add_report_args(parser):
+    parser.add_argument(
+        "--format", choices=("text", "json", "github", "sarif", "html"),
+        default="text", help="report format (default text)")
+    parser.add_argument(
+        "--fail-on", choices=("error", "warning", "never"), default=None,
+        help="minimum finding severity that makes the command fail "
+             "(default error; a config file may set it)")
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         prog=TOOL,
@@ -5917,12 +7138,14 @@ def build_parser():
                     "steam_appid.txt, missing DLLs, debug/secret files, "
                     "capsule sizes, AI disclosure draft, SteamPipe "
                     "build scripts.",
+        epilog=EXIT_CODE_HELP,
     )
     parser.add_argument("--version", action="version",
                         version="%s %s" % (TOOL, __version__))
     sub = parser.add_subparsers(dest="command")
 
-    check = sub.add_parser("check", help="check a build directory")
+    check = sub.add_parser("check", help="check a build directory",
+                           epilog=EXIT_CODE_HELP)
     check.add_argument("build_dir", help="directory that will be uploaded "
                                          "as the Steam depot")
     check.add_argument("--assets", metavar="DIR",
@@ -5935,11 +7158,7 @@ def build_parser():
                        help="fail if --ai-disclosure is not given")
     check.add_argument("--config", metavar="FILE",
                        help="JSON config file (CLI flags win)")
-    check.add_argument("--format",
-                       choices=("text", "json", "github", "sarif", "html"),
-                       default="text")
-    check.add_argument("--fail-on", choices=("error", "warning", "never"),
-                       default=None)
+    _add_report_args(check)
     check.add_argument("--max-file-mb", type=float, default=None,
                        help="warn on single files larger than this "
                             "(default 500, 0 disables)")
@@ -5957,7 +7176,7 @@ def build_parser():
                        help="ignore paths matching this glob (repeatable)")
     check.add_argument("--duplicates", action=argparse.BooleanOptionalAction,
                        default=None,
-                       help="hash files >= 1 MiB and report duplicates")
+                       help="hash same-size files and report duplicates wasting >= 512 KiB")
     check.add_argument("--scripts", metavar="PATH",
                        help="SteamPipe build script file, or folder "
                             "of app_build*.vdf scripts, to check "
@@ -5973,18 +7192,15 @@ def build_parser():
 
     scripts = sub.add_parser(
         "check-scripts",
-        help="check SteamPipe build scripts (app_build/depot_build VDF)")
+        help="check SteamPipe build scripts (app_build/depot_build VDF)",
+        epilog=EXIT_CODE_HELP)
     scripts.add_argument("path",
                          help="build script file, or folder containing "
                               "app_build*.vdf scripts")
     scripts.add_argument("--config", metavar="FILE",
                          help="JSON config file (scan_content and "
                               "fail_on are read; CLI flags win)")
-    scripts.add_argument("--format",
-                         choices=("text", "json", "github", "sarif", "html"),
-                         default="text")
-    scripts.add_argument("--fail-on", choices=("error", "warning", "never"),
-                         default=None)
+    _add_report_args(scripts)
     scripts.add_argument("--scan-content", action=argparse.BooleanOptionalAction,
                          default=None,
                          help="also scan the contents of files mapped "
@@ -5995,11 +7211,16 @@ def build_parser():
     _add_output_arg(scripts)
 
     init = sub.add_parser("init-config",
-                          help="write a starter config file")
-    init.add_argument("path", nargs="?", default="steam-release-doctor.json")
+                          help="write a starter config file",
+                          epilog=EXIT_CODE_HELP)
+    init.add_argument(
+        "path", nargs="?", default="steam-release-doctor.json",
+        help="config file to write (default steam-release-doctor.json; "
+             "an existing file is not overwritten)")
 
     completion = sub.add_parser(
-        "completion", help="print a shell completion script")
+        "completion", help="print a shell completion script",
+        epilog=EXIT_CODE_HELP)
     completion.add_argument("shell", choices=COMPLETION_SHELLS,
                             help="shell to generate completions for")
     return parser
@@ -6024,6 +7245,11 @@ def _merge_config(args):
             raise ConfigError(
                 "size budgets must be finite numbers >= 0 "
                 "(%s=%r)" % (key, cfg[key]))
+    # CLI --ignore values reach here unvalidated; config values
+    # were normalized in load_config (normalizing again is a
+    # no-op).  An empty or malformed pattern is a usage error
+    # (exit 2), never a silently ineffective exclusion.
+    cfg["ignore"] = _normalize_ignore_patterns(cfg["ignore"])
     return cfg
 
 

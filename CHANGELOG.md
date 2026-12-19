@@ -5,6 +5,42 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] - 2026-12-19
+
+### Added
+
+- Added an artwork preview contact sheet to the HTML report when
+  `--assets` is given: one card per artwork slot with the actual image
+  embedded, file name, actual and required dimensions, format, size,
+  and status. Missing slots show an empty placeholder, the Small
+  capsule is also shown at Steam's generated 184×69 and 120×45 sizes,
+  and the logo sits on a transparency checkerboard. Only PNG/JPG
+  images are embedded, up to 5 MiB per file and 20 MiB in total (at
+  most 10 screenshots), with omissions explained.
+- Added checks for optional artwork, only when present (a missing file
+  is not an error): Page Background 1438×810, Bundle Header 707×232,
+  App Icon 184×184 JPG, Event Cover 800×450, and Event Header
+  1920×622. Wrong dimensions are an error (SRD026); a non-JPG App Icon
+  is a warning (SRD032).
+- Added build-folder checks SRD061-SRD063 (111 check codes in total;
+  build-folder codes are now SRD001-SRD063 and SteamPipe codes
+  SRD100-SRD147): debug CRT DLLs such as `MSVCP*D.dll`,
+  `VCRUNTIME*D.dll`, and `ucrtbased.dll`, whether shipped or imported
+  (warning); mismatched Unity `<name>.exe` / `<name>_Data` pairs
+  (warning); and 32-bit-only Mach-O binaries (error).
+
+### Changed
+
+- Improved performance on large builds through narrower secret-scan
+  pre-filters, pre-compiled depot-path checks, and cached path-segment
+  classification.
+
+### Fixed
+
+- Fixed audit findings across build leftovers, InstallScript,
+  FileProperties, and the final depot set, including destination-path
+  classification and non-regular mapped files.
+
 ## [1.3.0] - 2026-12-19
 
 ### Added

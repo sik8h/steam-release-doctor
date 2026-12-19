@@ -97,6 +97,10 @@ steam-release-doctor --version
   路径问题）。
 - 调试符号，以及 Unity 的 `*_DoNotShip` /
   `*_BackUpThisFolder_ButDontShipItWithYourGame` 文件夹。
+- 随包提供或被导入的调试 CRT DLL，例如 `MSVCP*D.dll`、
+  `VCRUNTIME*D.dll`、`ucrtbased.dll`（SRD061，警告）；不匹配的 Unity
+  `<name>.exe` / `<name>_Data` 配对（SRD062，警告）；以及 macOS 已无法
+  运行的纯 32 位 Mach-O 二进制文件（SRD063，错误）。
 - `.log`、`.dmp`、`.DS_Store` 等开发残留文件。
 - FIFO、设备文件等特殊文件不会被打开，而是以警告形式报告并跳过。
 - 秘密文件（`.env`、私钥文件）和文件内容中的秘密模式。4 MiB 及以下的文件
@@ -144,6 +148,11 @@ steam-release-doctor --version
 宽度低于推荐的 1170 px 或超过 4096 px、单张图片达到 5 MB 或更大、
 动画超过 12 秒、截图与描述栏 GIF 合计达到 15 MB 或更大，以及无法解析
 的文件。如果没有描述栏资产，则跳过这些检查。
+
+同一文件夹中的可选资产仅在存在时检查，因此缺失不会报错：
+Page Background 1438×810、Bundle Header 707×232、App Icon 184×184 JPG、
+Event Cover 800×450、Event Header 1920×622。存在但尺寸不正确为错误
+（SRD026）；非 JPG 的 App Icon 为警告（SRD032）。
 
 ### AI 披露（`--ai-disclosure`）
 
@@ -270,6 +279,12 @@ python3 steam_release_doctor.py check build/windows \
 - `--format html` 输出单个自包含的 HTML 报告，不引用任何外部资源：
   包含摘要和发现表格，被基线抑制的发现会放在折叠部分中。长路径会在
   表格内换行，表格还包含供屏幕阅读器使用的列作用域和表标题。
+  与 `--assets` 一起使用时，报告还包含胶囊图预览联系表：每个资产槽位
+  一张卡片，嵌入实际图片，并显示文件名、实际尺寸与要求尺寸、格式、
+  大小和状态；缺失槽位显示为空占位符。小胶囊图还会以 Steam 自动生成
+  的 184×69 和 120×45 尺寸显示，徽标位于透明棋盘格背景上。仅嵌入
+  PNG/JPG，单文件上限 5 MiB、总上限 20 MiB（截图最多 10 张），被省略
+  的资产会说明原因。报告因此包含原始美术资源，分享时请注意。
 - `--output FILE` 可将任意输出格式的报告写入 `FILE`。如果无法写入
   文件，工具以退出码 2 结束。
 
@@ -297,8 +312,8 @@ python3 steam_release_doctor.py check build/windows \
   更改。
 - 新的检查和新的选项可以在次版本中添加。
 - 如果现有检查的严重程度发生变化，将在 CHANGELOG 中明确说明。
-- 检查代码范围：构建文件夹 SRD001-SRD060，SteamPipe 脚本
-  SRD100-SRD147（包括基线代码 SRD140），检查代码共 108 种。
+- 检查代码范围：构建文件夹 SRD001-SRD063，SteamPipe 脚本
+  SRD100-SRD147（包括基线代码 SRD140），检查代码共 111 种。
   `[$WIN32]` 之类的平台条件无法在本地求值，因此条件项会以
   SRD147 info 报告，不会被当作无条件适用。
 - JSON 输出键：顶层为 `tool`、`version`、`build_dir`、`summary`、
