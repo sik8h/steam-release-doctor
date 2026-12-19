@@ -68,9 +68,14 @@ steam-release-doctor --version
 설정 파일 안의 상대 경로는 설정 파일이 있는 폴더 기준으로 해석하고,
 명령줄 옵션이 설정 값보다 우선합니다. `check-scripts`도 `--config`를
 받습니다(`scan_content`와 `fail_on` 키가 적용됩니다).
+설정 파일에서 켠 불리언 키도 `--no-duplicates`, `--no-scan-content`,
+`--no-require-steam-api`, `--no-require-ai-disclosure`로 명령줄에서
+끌 수 있습니다.
 
 `completion bash|zsh|fish`는 셸 자동완성 스크립트를 표준 출력으로
 내보냅니다. 예: `source <(steam-release-doctor completion bash)`.
+명령, 옵션(`-h` 포함), `--format`·`--fail-on` 값, 파일 경로를
+자동완성합니다.
 
 ### 종료 코드
 
@@ -137,6 +142,13 @@ steam-release-doctor --version
 없으면 정보로, 스크린샷 중복은 경고로 보고합니다. WMV/ASF 파일도 내부
 규격(해상도·화면비·프레임레이트·비트레이트·코덱·음성 샘플레이트)을
 검사합니다.
+
+같은 폴더의 스토어 설명란 자산(파일명에 `description` 포함, 또는
+`description/` 하위 폴더 파일)도 검사합니다(SRD054-SRD060). 전부 경고
+등급입니다: 지원하지 않는 형식(지원 형식은 PNG·JPG·GIF·WEBP·MP4·WEBM),
+권장 가로 1170px 미만 또는 4096px 초과, 개별 이미지 5MB 이상, 12초를
+넘는 애니메이션, 스크린샷과 설명란 GIF 합계 15MB 이상, 해석할 수 없는
+파일. 설명란 자산이 없으면 이 검사는 건너뜁니다.
 
 ### AI 고지 (`--ai-disclosure`)
 
@@ -274,7 +286,8 @@ python3 steam_release_doctor.py check build/windows \
   저장소 Security 탭에 나타납니다.
 - `--format html`은 외부 자원이 없는 단일 HTML 보고서를 출력합니다.
   요약과 발견 사항 표를 담고, 기준선으로 억제된 항목은 접힌 섹션에
-  표시합니다.
+  표시합니다. 긴 경로는 표 안에서 줄바꿈되며, 스크린리더를 위한 열
+  범위(scope)와 표 설명(caption)도 포함합니다.
 - `--output FILE`은 어떤 출력 형식이든 보고서를 `FILE`에 기록합니다.
   파일에 쓸 수 없으면 종료 코드 2로 끝납니다.
 
@@ -302,8 +315,16 @@ python3 steam_release_doctor.py check build/windows \
   바뀌지 않습니다.
 - 새 검사와 새 옵션은 마이너 릴리스에서 추가될 수 있습니다.
 - 기존 검사의 심각도가 바뀌는 경우 CHANGELOG에 명시합니다.
-- 검사 코드 범위: 빌드 폴더 SRD001-SRD053, SteamPipe 스크립트
-  SRD100-SRD146(기준선 코드 SRD140 포함), 검사 코드 총 100종.
+- 검사 코드 범위: 빌드 폴더 SRD001-SRD060, SteamPipe 스크립트
+  SRD100-SRD147(기준선 코드 SRD140 포함), 검사 코드 총 108종.
+  `[$WIN32]` 같은 플랫폼 조건은 로컬에서 평가할 수 없어, 조건부
+  항목은 SRD147 info로 보고하고 무조건 적용되는 것으로 취급하지
+  않습니다.
+- JSON 출력 키: 최상위 `tool`, `version`, `build_dir`, `summary`,
+  `findings`, `suppressed_findings`. `summary`는 `files`, `total_bytes`,
+  `errors`, `warnings`, `infos`, `suppressed`, 각 finding은 `code`,
+  `severity`, `path`, `message`, `hint`를 가집니다. `check-scripts`에서는
+  `build_dir` 값이 스크립트 폴더 경로입니다.
 
 ## 한계
 

@@ -68,9 +68,14 @@ steam-release-doctor --version
 Relative paths in a config file are resolved relative to the config file's
 folder, and command-line options override config values. `check-scripts`
 also accepts `--config` (the `scan_content` and `fail_on` keys apply).
+Boolean config keys can also be turned off from the command line with
+`--no-duplicates`, `--no-scan-content`, `--no-require-steam-api`, and
+`--no-require-ai-disclosure`, even when the config file enables them.
 
 `completion bash|zsh|fish` prints a shell completion script to standard
-output, for example `source <(steam-release-doctor completion bash)`.
+output, for example `source <(steam-release-doctor completion bash)`. The
+scripts complete commands, options (including `-h`), `--format` and
+`--fail-on` values, and file paths.
 
 ### Exit codes
 
@@ -143,6 +148,15 @@ No trailer at all is reported as info, duplicate screenshots as a
 warning. WMV/ASF files also get their internal specifications checked
 (resolution, aspect ratio, frame rate, bitrate, codecs, and audio
 sample rate).
+
+Store description assets in the same folder (file names containing
+`description`, or files under a `description/` subfolder) are also checked
+(SRD054-SRD060), all as warnings: unsupported format (supported formats are
+PNG, JPG, GIF, WEBP, MP4, and WEBM), image width below the recommended
+1170 px or above 4096 px, an individual image of 5 MB or more, an animation
+longer than 12 seconds, screenshots plus description GIFs totaling 15 MB or
+more, and unparseable files. If there are no description assets, these checks
+are skipped.
 
 ### AI disclosure (`--ai-disclosure`)
 
@@ -282,7 +296,8 @@ python3 steam_release_doctor.py check build/windows \
   appear in the repository Security tab.
 - `--format html` emits a single self-contained HTML report with no external
   resources: a summary plus a findings table, with baseline-suppressed
-  findings in a collapsed section.
+  findings in a collapsed section. Long paths wrap inside the table, and
+  the table includes column scopes and a caption for screen readers.
 - `--output FILE` writes the report to `FILE` in any output format. If the
   file cannot be written, the tool exits with code 2.
 
@@ -311,9 +326,16 @@ Version 1.0.0 declares a stable interface for the 1.x series:
 - New checks and new options may be added in minor releases.
 - If the severity of an existing check ever changes, the change will be
   called out explicitly in the CHANGELOG.
-- Check code ranges: build folder SRD001-SRD053, SteamPipe scripts
-  SRD100-SRD146 (including the baseline code SRD140), 100 check codes
-  in total.
+- Check code ranges: build folder SRD001-SRD060, SteamPipe scripts
+  SRD100-SRD147 (including the baseline code SRD140), 108 check codes
+  in total. Platform conditionals such as `[$WIN32]` cannot be
+  evaluated locally, so conditional entries are reported as
+  SRD147 info and are not treated as unconditional.
+- JSON output keys: top level `tool`, `version`, `build_dir`, `summary`,
+  `findings`, `suppressed_findings`; `summary` has `files`, `total_bytes`,
+  `errors`, `warnings`, `infos`, `suppressed`; each finding has `code`,
+  `severity`, `path`, `message`, `hint`. For `check-scripts`, the
+  `build_dir` value is the scripts folder path.
 
 ## Limitations
 

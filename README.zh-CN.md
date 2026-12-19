@@ -66,10 +66,13 @@ steam-release-doctor --version
 `require_ai_disclosure`、`scripts`、`scan_content` 和 `duplicates`。
 配置文件中的相对路径以配置文件所在文件夹为基准解析，命令行选项优先于
 配置值。`check-scripts` 也接受 `--config`（应用 `scan_content` 和
-`fail_on` 键）。
+`fail_on` 键）。配置文件中启用的布尔键也可以通过
+`--no-duplicates`、`--no-scan-content`、`--no-require-steam-api` 和
+`--no-require-ai-disclosure` 在命令行中关闭。
 
 `completion bash|zsh|fish` 会将 shell 补全脚本输出到标准输出，例如
-`source <(steam-release-doctor completion bash)`。
+`source <(steam-release-doctor completion bash)`。补全内容包括命令、
+选项（包括 `-h`）、`--format` 与 `--fail-on` 的值，以及文件路径。
 
 ### 退出码
 
@@ -134,6 +137,13 @@ steam-release-doctor --version
 音频采样率不是 44/44.1/48 kHz。完全没有预告片时报告为信息，截图
 重复报告为警告。WMV/ASF 文件也会检查其内部规格（分辨率、宽高比、
 帧率、比特率、编解码器和音频采样率）。
+
+同一文件夹中的商店描述栏资产（文件名包含 `description`，或
+`description/` 子文件夹中的文件）也会被检查（SRD054-SRD060），全部为
+警告级别：不支持的格式（支持 PNG、JPG、GIF、WEBP、MP4、WEBM）、图片
+宽度低于推荐的 1170 px 或超过 4096 px、单张图片达到 5 MB 或更大、
+动画超过 12 秒、截图与描述栏 GIF 合计达到 15 MB 或更大，以及无法解析
+的文件。如果没有描述栏资产，则跳过这些检查。
 
 ### AI 披露（`--ai-disclosure`）
 
@@ -258,7 +268,8 @@ python3 steam_release_doctor.py check build/windows \
   （例如使用 `github/codeql-action/upload-sarif`），发现会出现在
   仓库的 Security 选项卡中。
 - `--format html` 输出单个自包含的 HTML 报告，不引用任何外部资源：
-  包含摘要和发现表格，被基线抑制的发现会放在折叠部分中。
+  包含摘要和发现表格，被基线抑制的发现会放在折叠部分中。长路径会在
+  表格内换行，表格还包含供屏幕阅读器使用的列作用域和表标题。
 - `--output FILE` 可将任意输出格式的报告写入 `FILE`。如果无法写入
   文件，工具以退出码 2 结束。
 
@@ -286,8 +297,15 @@ python3 steam_release_doctor.py check build/windows \
   更改。
 - 新的检查和新的选项可以在次版本中添加。
 - 如果现有检查的严重程度发生变化，将在 CHANGELOG 中明确说明。
-- 检查代码范围：构建文件夹 SRD001-SRD053，SteamPipe 脚本
-  SRD100-SRD146（包括基线代码 SRD140），检查代码共 100 种。
+- 检查代码范围：构建文件夹 SRD001-SRD060，SteamPipe 脚本
+  SRD100-SRD147（包括基线代码 SRD140），检查代码共 108 种。
+  `[$WIN32]` 之类的平台条件无法在本地求值，因此条件项会以
+  SRD147 info 报告，不会被当作无条件适用。
+- JSON 输出键：顶层为 `tool`、`version`、`build_dir`、`summary`、
+  `findings`、`suppressed_findings`；`summary` 包含 `files`、
+  `total_bytes`、`errors`、`warnings`、`infos`、`suppressed`；每个
+  finding 包含 `code`、`severity`、`path`、`message`、`hint`。
+  在 `check-scripts` 中，`build_dir` 的值是脚本文件夹路径。
 
 ## 限制
 

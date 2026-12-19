@@ -70,9 +70,14 @@ steam-release-doctor --version
 設定ファイル内の相対パスは設定ファイルのあるフォルダーを基準に解決され、
 コマンドラインオプションが設定値より優先されます。`check-scripts` も
 `--config` を受け付けます（`scan_content` と `fail_on` キーが適用されます）。
+設定ファイルで有効にしたブール値キーも、`--no-duplicates`、
+`--no-scan-content`、`--no-require-steam-api`、
+`--no-require-ai-disclosure` でコマンドラインから無効にできます。
 
 `completion bash|zsh|fish` はシェル補完スクリプトを標準出力に出力します。
-例: `source <(steam-release-doctor completion bash)`。
+例: `source <(steam-release-doctor completion bash)`。コマンド、
+オプション（`-h` を含む）、`--format`・`--fail-on` の値、ファイル
+パスを補完します。
 
 ### 終了コード
 
@@ -145,6 +150,14 @@ steam-release-doctor --version
 警告として報告します。WMV/ASF ファイルも内部仕様（解像度、アスペクト
 比、フレームレート、ビットレート、コーデック、音声サンプルレート）を
 検査します。
+
+同じフォルダーのストア説明欄アセット（ファイル名に `description` を
+含むもの、または `description/` サブフォルダーのファイル）も検査します
+（SRD054-SRD060）。すべて警告レベルです: 対応していない形式（対応形式は
+PNG、JPG、GIF、WEBP、MP4、WEBM）、推奨の横幅 1170px 未満または
+4096px 超過、個別画像 5MB 以上、12 秒を超えるアニメーション、
+スクリーンショットと説明欄 GIF の合計 15MB 以上、解析できないファイル。
+説明欄アセットがない場合、この検査はスキップされます。
 
 ### AI 開示（`--ai-disclosure`）
 
@@ -291,7 +304,8 @@ python3 steam_release_doctor.py check build/windows \
   リポジトリの Security タブに表示されます。
 - `--format html` は、外部リソースのない単一の HTML レポートを出力
   します。概要と検出結果の表を含み、ベースラインで抑制された検出は
-  折りたたまれたセクションに表示されます。
+  折りたたまれたセクションに表示されます。長いパスは表の中で折り返され、
+  スクリーンリーダー向けに列スコープと表キャプションも含まれます。
 - `--output FILE` は、どの出力形式でもレポートを `FILE` に書き出します。
   ファイルに書き込めない場合は終了コード 2 で終わります。
 
@@ -320,9 +334,16 @@ python3 steam_release_doctor.py check build/windows \
 - 新しい検査や新しいオプションはマイナーリリースで追加されることが
   あります。
 - 既存の検査の重大度が変わる場合は、CHANGELOG に明記します。
-- 検査コードの範囲: ビルドフォルダー SRD001-SRD053、SteamPipe
-  スクリプト SRD100-SRD146（ベースラインコード SRD140 を含む）、
-  検査コードは合計 100 種類。
+- 検査コードの範囲: ビルドフォルダー SRD001-SRD060、SteamPipe
+  スクリプト SRD100-SRD147（ベースラインコード SRD140 を含む）、
+  検査コードは合計 108 種類。`[$WIN32]` のようなプラットフォーム
+  条件はローカルでは評価できないため、条件付き項目は SRD147 info
+  として報告し、無条件に適用されるものとしては扱いません。
+- JSON 出力キー: トップレベルは `tool`、`version`、`build_dir`、
+  `summary`、`findings`、`suppressed_findings`。`summary` は `files`、
+  `total_bytes`、`errors`、`warnings`、`infos`、`suppressed`、各 finding
+  は `code`、`severity`、`path`、`message`、`hint` を持ちます。
+  `check-scripts` では `build_dir` の値はスクリプトフォルダーのパスです。
 
 ## 制限事項
 

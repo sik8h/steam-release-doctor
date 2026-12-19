@@ -25,10 +25,13 @@ import re
 import stat
 import struct
 import sys
+import tempfile
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import quote
 
-__version__ = "1.2.1"
+__version__ = "1.3.0"
 TOOL = "steam-release-doctor"
 
 MIB = 1024 * 1024
@@ -38,6 +41,22 @@ MIB = 1024 * 1024
 # ---------------------------------------------------------------------------
 
 SEVERITIES = ("error", "warning", "info")
+
+_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+
+
+def _clean_text(value):
+    """Return text that can always be encoded as UTF-8.
+
+    POSIX filenames that are not valid UTF-8 reach Python as lone
+    surrogates (surrogateescape).  Left alone they make JSON/SARIF
+    output invalid and crash UTF-8 file writes, so every rendered
+    string replaces them with U+FFFD.  The displayed path then
+    differs from the raw filename bytes, which is acceptable for a
+    report; internal matching (for example baselines) still uses
+    the original strings.
+    """
+    return _SURROGATE_RE.sub("\ufffd", str(value))
 
 
 @dataclass
@@ -50,11 +69,11 @@ class Finding:
 
     def as_dict(self):
         return {
-            "code": self.code,
-            "severity": self.severity,
-            "path": self.path,
-            "message": self.message,
-            "hint": self.hint,
+            "code": _clean_text(self.code),
+            "severity": _clean_text(self.severity),
+            "path": _clean_text(self.path),
+            "message": _clean_text(self.message),
+            "hint": _clean_text(self.hint),
         }
 
 
@@ -88,7 +107,7 @@ class Report:
         return {
             "tool": TOOL,
             "version": __version__,
-            "build_dir": self.build_dir,
+            "build_dir": _clean_text(self.build_dir),
             "summary": self.summary(),
             "findings": [f.as_dict() for f in self.findings],
             "suppressed_findings": [f.as_dict()
@@ -154,16 +173,90 @@ def _is_regular_file(path):
         return False
 
 
+def _validate_write_target(path):
+    """Validate a file the tool is about to write.
+
+    Returns (normalized_path, overwrote_existing, error_message).
+    The path is normalized first: lexists/lstat report False for a
+    non-directory path with a trailing separator ("fifo/",
+    "link/.") while open() would normalize and follow it, which
+    used to bypass the non-regular-file protection entirely
+    (blocking forever on a FIFO, following symlinks).
+    """
+    raw = str(path)
+    normalized = os.path.normpath(raw)
+    overwrote = os.path.lexists(normalized)
+    if overwrote and not _is_regular_file(normalized):
+        return normalized, overwrote, (
+            "exists and is not a regular file")
+    if not overwrote and raw != normalized and (
+            raw.endswith(os.sep)
+            or (os.altsep and raw.endswith(os.altsep))
+            or raw.endswith(os.sep + ".")):
+        return normalized, overwrote, (
+            "ends with a separator but does not name an existing "
+            "regular file")
+    parent = Path(normalized).parent
+    if str(parent) and not parent.is_dir():
+        return normalized, overwrote, (
+            "parent is not an existing directory")
+    return normalized, overwrote, None
+
+
+def _atomic_write_text(path, text):
+    """Write text via a temporary file in the same directory.
+
+    The target is replaced only once the new content is complete,
+    so an interruption cannot leave a truncated report or
+    baseline behind, and a target swapped for a symlink or FIFO
+    after validation is replaced itself rather than followed or
+    blocked on.  An existing file's permission bits are kept.
+    Raises OSError on failure; the temporary file is removed.
+    """
+    normalized = os.path.normpath(str(path))
+    parent = str(Path(normalized).parent) or "."
+    try:
+        mode = stat.S_IMODE(os.lstat(normalized).st_mode)
+    except OSError:
+        mode = 0o644
+    fd, tmp = tempfile.mkstemp(
+        dir=parent,
+        prefix=".%s." % Path(normalized).name,
+        suffix=".tmp")
+    try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, normalized)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def load_config(path):
     """Load and validate a JSON config file. Raises ConfigError."""
     if not _is_regular_file(path):
         raise ConfigError("cannot read config %s: not a regular file" % path)
     try:
         text = Path(path).read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        raise ConfigError(
+            "config %s is not valid UTF-8: %s" % (path, exc))
     except OSError as exc:
         raise ConfigError("cannot read config %s: %s" % (path, exc))
     try:
         data = json.loads(text)
+    except RecursionError:
+        # Deeply nested JSON exhausts the decoder's recursion; that
+        # is malformed input (exit 2), not a checker crash.
+        raise ConfigError(
+            "config %s is not valid JSON: nested too deeply" % path)
     except ValueError as exc:
         raise ConfigError("config %s is not valid JSON: %s" % (path, exc))
     if not isinstance(data, dict):
@@ -222,28 +315,38 @@ PE_MACHINE_NAMES = {
 
 # DLLs that ship with Windows itself; a game never needs to bundle these.
 SYSTEM_DLLS = {
-    "advapi32.dll", "bcrypt.dll", "cfgmgr32.dll", "combase.dll",
-    "comctl32.dll", "comdlg32.dll", "crypt32.dll", "d2d1.dll",
+    "advapi32.dll", "avrt.dll", "bcrypt.dll", "bcryptprimitives.dll",
+    "cfgmgr32.dll", "combase.dll", "comctl32.dll", "comdlg32.dll",
+    "crypt32.dll", "cryptbase.dll", "d2d1.dll", "d3d8.dll",
     "d3d9.dll", "d3d10.dll", "d3d10_1.dll", "d3d11.dll", "d3d12.dll",
-    "d3dcompiler_47.dll", "dinput8.dll", "dnsapi.dll", "dsound.dll",
-    "dwmapi.dll", "dxgi.dll", "gdi32.dll", "glu32.dll", "hid.dll",
-    "imm32.dll", "iphlpapi.dll", "kernel32.dll", "kernelbase.dll",
-    "mf.dll", "mfplat.dll", "mfreadwrite.dll", "msvcrt.dll",
-    "ncrypt.dll", "ntdll.dll", "ole32.dll", "oleaut32.dll",
-    "opengl32.dll", "powrprof.dll", "psapi.dll", "rpcrt4.dll",
-    "secur32.dll", "setupapi.dll", "shell32.dll", "shlwapi.dll",
-    "ucrtbase.dll", "urlmon.dll", "user32.dll", "uxtheme.dll",
-    "version.dll", "winhttp.dll", "wininet.dll", "winmm.dll",
-    "winspool.drv", "ws2_32.dll", "wsock32.dll", "xinput1_3.dll",
-    "xinput1_4.dll", "xinput9_1_0.dll",
+    "dbghelp.dll", "ddraw.dll", "dinput.dll", "dinput8.dll",
+    "dnsapi.dll", "dsound.dll", "dwmapi.dll", "dxcore.dll",
+    "dxgi.dll", "dxva2.dll", "evr.dll", "gdi32.dll",
+    "gdi32full.dll", "glu32.dll", "hid.dll", "imagehlp.dll",
+    "imm32.dll", "iphlpapi.dll", "kernel.appcore.dll",
+    "kernel32.dll", "kernelbase.dll", "mf.dll", "mfplat.dll",
+    "mfreadwrite.dll", "mmdevapi.dll", "msasn1.dll", "mscoree.dll",
+    "msvcrt.dll", "mswsock.dll", "ncrypt.dll", "netapi32.dll",
+    "ntdll.dll", "ole32.dll", "oleaut32.dll", "opengl32.dll",
+    "powrprof.dll", "propsys.dll", "psapi.dll", "rpcrt4.dll",
+    "sechost.dll", "secur32.dll", "setupapi.dll", "shell32.dll",
+    "shcore.dll", "shlwapi.dll", "sspicli.dll", "ucrtbase.dll",
+    "urlmon.dll", "user32.dll", "userenv.dll", "uxtheme.dll",
+    "version.dll", "vulkan-1.dll", "win32u.dll", "winhttp.dll",
+    "wininet.dll", "winmm.dll", "winspool.drv", "wintrust.dll",
+    "wlanapi.dll", "ws2_32.dll", "wsock32.dll", "wtsapi32.dll",
+    "xaudio2_8.dll", "xaudio2_9.dll", "xinput1_4.dll",
+    "xinput9_1_0.dll",
 }
 
 
 def is_system_dll(name):
-    low = name.lower()
+    # Import names may carry a relative path; only the basename decides
+    # whether Windows itself provides the library.  Redistributable-only
+    # libraries (xaudio2_7, xinput1_3, d3dcompiler_47, ...) are
+    # deliberately absent: a clean Windows install may not have them.
+    low = name.replace("\\", "/").rsplit("/", 1)[-1].lower()
     if low.startswith("api-ms-") or low.startswith("ext-ms-"):
-        return True
-    if low.startswith("xaudio2_"):
         return True
     return low in SYSTEM_DLLS
 
@@ -251,9 +354,15 @@ def is_system_dll(name):
 class PEInfo:
     def __init__(self):
         self.machine = None
+        self.characteristics = 0
+        self.is_dll = False
         self.imports = []
         self.delay_imports = []
         self.error = None
+        # Set when the headers parse but the import / delay-import
+        # directory is corrupt; reported like ``error`` (SRD008) without
+        # discarding the machine type or the imports that did parse.
+        self.import_error = None
 
 
 def parse_pe(path):
@@ -308,6 +417,11 @@ def _parse_pe_bytes(data, info):
     coff = pe_off + 4
     machine, num_sections = struct.unpack_from("<HH", data, coff)
     (opt_size,) = struct.unpack_from("<H", data, coff + 16)
+    (info.characteristics,) = struct.unpack_from("<H", data, coff + 18)
+    info.is_dll = bool(info.characteristics & 0x2000)
+    if machine == 0:
+        info.error = "unknown machine type 0x0000"
+        return
     info.machine = machine
     opt = coff + 20
     if opt + opt_size > len(data) or opt_size < 2:
@@ -315,11 +429,17 @@ def _parse_pe_bytes(data, info):
         return
     (magic,) = struct.unpack_from("<H", data, opt)
     if magic == 0x20B:  # PE32+
-        image_base = struct.unpack_from("<Q", data, opt + 24)[0]
         dirs_off = opt + 112
+        if opt_size < 112:
+            info.error = "truncated optional header"
+            return
+        image_base = struct.unpack_from("<Q", data, opt + 24)[0]
     elif magic == 0x10B:  # PE32
-        image_base = struct.unpack_from("<I", data, opt + 28)[0]
         dirs_off = opt + 96
+        if opt_size < 96:
+            info.error = "truncated optional header"
+            return
+        image_base = struct.unpack_from("<I", data, opt + 28)[0]
     else:
         info.error = "unknown optional-header magic 0x%x" % magic
         return
@@ -348,7 +468,7 @@ def _parse_pe_bytes(data, info):
         return None
 
     def read_cstr(off):
-        if off is None or off >= len(data):
+        if off is None or off < 0 or off >= len(data):
             return None
         end = data.find(b"\x00", off, min(len(data), off + 512))
         if end == -1:
@@ -364,38 +484,77 @@ def _parse_pe_bytes(data, info):
             return 0, 0
         return struct.unpack_from("<II", data, off)
 
+    def import_name(name_rva, kind):
+        """Resolve an import name RVA, flagging corrupt structures.
+
+        A zero / unmapped / unterminated name must not silently read
+        as "no imports" (or as the header bytes at offset 0): the
+        binary is corrupt and earns an SRD008 warning instead.
+        """
+        if name_rva <= 0:
+            info.import_error = "%s descriptor has no name RVA" % kind
+            return None
+        name = read_cstr(rva_to_off(name_rva))
+        if not name:
+            info.import_error = (
+                "%s name RVA 0x%x does not resolve to a "
+                "NUL-terminated string" % (kind, name_rva))
+            return None
+        return name
+
     # Normal imports: array of 20-byte descriptors, name RVA at +12.
     imp_rva, _ = directory(1)
     if imp_rva:
         off = rva_to_off(imp_rva)
-        for _ in range(4096):
-            if off is None or off + 20 > len(data):
-                break
-            fields = struct.unpack_from("<IIIII", data, off)
-            if fields == (0, 0, 0, 0, 0):
-                break
-            name = read_cstr(rva_to_off(fields[3]))
-            if name:
-                info.imports.append(name)
-            off += 20
+        if off is None:
+            info.import_error = (
+                "import directory RVA 0x%x is not mapped by any "
+                "section" % imp_rva)
+        else:
+            for _ in range(4096):
+                if off + 20 > len(data):
+                    info.import_error = (
+                        "import descriptor table is truncated")
+                    break
+                fields = struct.unpack_from("<IIIII", data, off)
+                if fields == (0, 0, 0, 0, 0):
+                    break
+                name = import_name(fields[3], "import")
+                if name:
+                    info.imports.append(name)
+                off += 20
+            else:
+                info.import_error = (
+                    "import descriptor table has no terminator")
 
     # Delay-load imports: array of 32-byte descriptors, name at +4.
     delay_rva, _ = directory(13)
     if delay_rva:
         off = rva_to_off(delay_rva)
-        for _ in range(4096):
-            if off is None or off + 32 > len(data):
-                break
-            attrs, name_field = struct.unpack_from("<II", data, off)
-            if attrs == 0 and name_field == 0:
-                break
-            # Attribute bit 0 set: fields are RVAs.  Clear: virtual
-            # addresses, so subtract the image base.
-            name_rva = name_field if attrs & 1 else name_field - image_base
-            name = read_cstr(rva_to_off(name_rva))
-            if name:
-                info.delay_imports.append(name)
-            off += 32
+        if off is None:
+            info.import_error = (
+                "delay-import directory RVA 0x%x is not mapped by "
+                "any section" % delay_rva)
+        else:
+            for _ in range(4096):
+                if off + 32 > len(data):
+                    info.import_error = (
+                        "delay-import descriptor table is truncated")
+                    break
+                attrs, name_field = struct.unpack_from("<II", data, off)
+                if attrs == 0 and name_field == 0:
+                    break
+                # Attribute bit 0 set: fields are RVAs.  Clear: virtual
+                # addresses, so subtract the image base.
+                name_rva = (name_field if attrs & 1
+                            else name_field - image_base)
+                name = import_name(name_rva, "delay-import")
+                if name:
+                    info.delay_imports.append(name)
+                off += 32
+            else:
+                info.import_error = (
+                    "delay-import descriptor table has no terminator")
 
 
 def sniff_executable(path):
@@ -460,33 +619,85 @@ class ImageInfo:
 
 
 def image_info(path):
-    """Return ImageInfo or None if the header cannot be understood."""
+    """Return ImageInfo or None if the header cannot be understood
+    or the file is truncated (header only, no image data/end mark)."""
     if not _is_regular_file(path):
         return None
     try:
+        size = os.path.getsize(path)
         with open(path, "rb") as fh:
-            head = fh.read(64 * 1024)
+            # 1 MiB so a JPEG whose SOF segment sits behind large
+            # APPn/COM segments is still recognised.
+            head = fh.read(1024 * 1024)
     except OSError:
         return None
     if len(head) < 10:
         return None
+    info = None
     if head[:8] == b"\x89PNG\r\n\x1a\n":
-        return _png_info(head)
-    if head[:2] == b"\xff\xd8":
-        return _jpeg_info(head)
-    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
-        return _webp_info(head)
-    if head[:6] in (b"GIF87a", b"GIF89a"):
+        info = _png_info(head)
+    elif head[:2] == b"\xff\xd8":
+        info = _jpeg_info(head)
+    elif head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        info = _webp_info(head)
+    elif head[:6] in (b"GIF87a", b"GIF89a"):
         width, height = struct.unpack_from("<HH", head, 6)
-        return ImageInfo("gif", width, height)
-    if head[:2] == b"BM" and len(head) >= 26:
+        info = ImageInfo("gif", width, height)
+    elif head[:2] == b"BM" and len(head) >= 26:
         (dib_size,) = struct.unpack_from("<I", head, 14)
         if dib_size >= 40:
             width, height = struct.unpack_from("<ii", head, 18)
-            return ImageInfo("bmp", width, abs(height))
-        width, height = struct.unpack_from("<HH", head, 18)
-        return ImageInfo("bmp", width, height)
-    return None
+            info = ImageInfo("bmp", width, abs(height))
+        else:
+            width, height = struct.unpack_from("<HH", head, 18)
+            info = ImageInfo("bmp", width, height)
+    if info is None or not _image_complete(path, head, size, info.format):
+        return None
+    return info
+
+
+def _image_complete(path, head, size, fmt):
+    """Minimum completeness check: image data and an end mark must
+    be present, so a header-only truncated file does not pass."""
+    try:
+        if fmt == "png":
+            # Walk chunk headers (seeking over payloads): at least
+            # one IDAT and a closing IEND, all within the file.
+            seen_idat = False
+            off = 8
+            with open(path, "rb") as fh:
+                while off + 8 <= size:
+                    fh.seek(off)
+                    header = fh.read(8)
+                    if len(header) < 8:
+                        return False
+                    (length,) = struct.unpack(">I", header[:4])
+                    chunk_type = header[4:8]
+                    if off + 12 + length > size:
+                        return False
+                    if chunk_type == b"IDAT":
+                        seen_idat = True
+                    elif chunk_type == b"IEND":
+                        return seen_idat
+                    off += 12 + length
+            return False
+        if fmt == "jpeg":
+            with open(path, "rb") as fh:
+                fh.seek(max(0, size - 2))
+                return fh.read(2) == b"\xff\xd9"  # EOI
+        if fmt == "gif":
+            with open(path, "rb") as fh:
+                fh.seek(max(0, size - 1))
+                return fh.read(1) == b"\x3b"  # trailer
+        if fmt == "webp":
+            (riff_size,) = struct.unpack_from("<I", head, 4)
+            return riff_size + 8 <= size
+        if fmt == "bmp":
+            (declared,) = struct.unpack_from("<I", head, 2)
+            return declared == 0 or declared <= size
+    except (OSError, struct.error):
+        return False
+    return True
 
 
 def _png_info(data):
@@ -603,18 +814,51 @@ SECRET_PATTERNS = [
     ("private key block",
      re.compile(r"-----BEGIN\s+(?:[A-Z]+\s+)?PRIVATE KEY-----"),
      (b"private key-----",)),
-    ("AWS access key id", re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
-     (b"akia",)),
+    ("AWS access key id",
+     re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
+     (b"akia", b"asia")),
     ("GitHub token",
      re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})"),
      (b"gh", b"github_pat_")),
     ("Slack token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}"),
      (b"xox",)),
+    ("JWT",
+     re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
+                r"\.[A-Za-z0-9_-]{10,}\b"),
+     (b"eyj",)),
+    ("Google API key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),
+     (b"aiza",)),
+    ("Stripe live key",
+     re.compile(r"\b[sr]k_live_[0-9A-Za-z]{16,}\b"),
+     (b"sk_live_", b"rk_live_")),
+    ("OpenAI API key",
+     re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b"),
+     (b"sk-",)),
+    # The capture group is the credential itself; it is only used for
+    # placeholder suppression and is never reported.
+    ("Bearer token",
+     re.compile(r"(?i)\bAuthorization\s*:\s*Bearer\s+"
+                r"([A-Za-z0-9._~+/=-]{16,})"),
+     (b"bearer",)),
+    ("URL basic-auth password",
+     re.compile(r"\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s/@:]+:"
+                r"([^\s/@]{8,})@[^\s/]+"),
+     (b"://",)),
 ]
 
+# Keys may be quoted (JSON/YAML) and may carry a descriptive prefix
+# (DB_PASSWORD, client_secret, aws_secret_access_key, clientSecret).
+# The separator must follow the secret-bearing part of the key (apart
+# from a trailing key/value segment), so descriptor keys such as
+# access_token_count and api_key_label do not match.  Groups are the
+# key, the value quote (if any), the quoted value and the bare value.
 ASSIGNMENT_RE = re.compile(
-    r"(?i)\b(api[_-]?key|secret|password|passwd|access[_-]?token"
-    r"|auth[_-]?token)\b\s*[:=]\s*[\"']?([^\s\"',;]{8,})"
+    r"(?i)(?<![A-Za-z0-9_-])[\"']?"
+    r"([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|api[_-]?key"
+    r"|access[_-]?token|auth[_-]?token|secret[_-]?key|password|passwd"
+    r"|secret|token)(?:[_-](?:key|value))?)"
+    r"[\"']?\s*[:=]\s*"
+    r"(?:([\"'])([^\s\"',;]{8,})\2|([^\s\"',;]{8,}))"
 )
 # Necessary substrings for ASSIGNMENT_RE, one per alternative family:
 # api[_-]?key contains "api", password/passwd contain "passw", and both
@@ -650,18 +894,59 @@ def _secret_candidates(raw):
     return kinds, assignment
 PLACEHOLDER_VALUES = {
     "example", "placeholder", "changeme", "your-key-here", "xxxxxxxx",
-    "todo", "none", "null", "true", "false",
+    "todo", "none", "null", "true", "false", "undefined", "redacted",
+    "masked", "hidden", "omitted", "not-set", "not_set", "replace-me",
+    "insert-here",
 }
+_PLACEHOLDER_PREFIX_RE = re.compile(
+    r"^(?:todo|test|dummy|fake|sample|mock|demo|placeholder|replace"
+    r"|insert|enter|your|example|change|set)(?:[-_:.0-9]|$)")
+# Words that mark an unquoted value as a descriptive variable name
+# (config_value, userPassword, stored_token) rather than a literal.
+_VARIABLE_WORDS = (
+    "value", "key", "token", "secret", "password", "passwd", "config",
+    "setting", "env", "stored", "current", "user", "auth", "api",
+    "credential",
+)
 
 
-def _looks_like_placeholder(value):
-    low = value.lower().strip("\"'<>")
+def _looks_like_placeholder(value, quoted=False):
+    """True for placeholder values and, for unquoted assignments,
+    non-literal values such as function calls and variable references.
+    Quoted values are literals, so only placeholder wording applies."""
+    low = value.lower().strip("\"'<>").rstrip(")]}")
     if low in PLACEHOLDER_VALUES:
         return True
-    if low.startswith(("your-", "your_", "<", "${", "{{", "example")):
+    if low.startswith(("<", "${", "{{", "%(", "{")):
         return True
-    if set(low) <= {"x", "*", ".", "-"}:
+    if _PLACEHOLDER_PREFIX_RE.match(low):
         return True
+    if "example" in low or "placeholder" in low or "your-" in low \
+            or "your_" in low:
+        return True
+    if set(low) <= {"x", "*", ".", "-", "_"}:
+        return True
+    if len(set(low)) == 1:
+        return True
+    if quoted:
+        return False
+    # Function calls and index expressions read the secret from
+    # somewhere else; they are not hard-coded values.
+    if "(" in value or "[" in value:
+        return True
+    # Variable references: $name, %NAME%, dotted paths
+    # (settings.password, process.env.API_KEY) and descriptive
+    # snake_case / camelCase names.
+    if re.fullmatch(r"\$[A-Za-z_][A-Za-z0-9_]*", value) \
+            or re.fullmatch(r"%[A-Za-z_][A-Za-z0-9_]*%", value):
+        return True
+    if re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*"
+                    r"(?:\.[A-Za-z_$][A-Za-z0-9_$]*)+", value):
+        return True
+    if re.fullmatch(r"[a-z]+(?:_[a-z]+)+", value) \
+            or re.fullmatch(r"[a-z]+(?:[A-Z][a-z]+)+", value) \
+            or re.fullmatch(r"[A-Za-z]+", value):
+        return any(word in low for word in _VARIABLE_WORDS)
     return False
 
 
@@ -823,7 +1108,7 @@ def scan_build(build_dir, cfg, report):
 
     _check_executables(report, cfg, entries, executables, app_bundles)
     _check_steam_api(report, cfg, executables, steam_libs)
-    _check_dll_dependencies(report, entries, pe_files)
+    _check_dll_dependencies(report, entries, pe_files, executables)
     if cfg.get("duplicates"):
         _check_duplicates(report, entries)
     if cfg["max_total_mb"] and report.total_bytes > cfg["max_total_mb"] * MIB:
@@ -905,14 +1190,22 @@ def _check_file(report, cfg, entry, executables, pe_files, steam_libs):
     if ext in (".exe", ".dll"):
         info = parse_pe(entry.abspath)
         pe_files.append((entry, info))
-        if info.error:
+        parse_error = info.error or info.import_error
+        if parse_error:
             if entry.size > 0:
                 report.add("SRD008", "warning", rel,
-                           "cannot parse PE file: %s" % info.error,
+                           "cannot parse PE file: %s" % parse_error,
                            "The binary may be corrupt or not a real "
                            "Windows executable.")
-        elif ext == ".exe":
-            executables.append((entry, "pe", info.machine))
+        if ext == ".exe" and not info.error:
+            if info.is_dll:
+                report.add("SRD008", "warning", rel,
+                           "PE file has the DLL characteristic flag "
+                           "set, so it is not a launchable executable",
+                           "Ship the real executable, or rename this "
+                           "library to .dll if it is one.")
+            else:
+                executables.append((entry, "pe", info.machine))
     elif ext == "" or low.endswith((".x86_64", ".x86")):
         sniffed = sniff_executable(entry.abspath)
         if sniffed is not None:
@@ -927,7 +1220,16 @@ def _check_file(report, cfg, entry, executables, pe_files, steam_libs):
 
     if low in STEAM_API_NAMES:
         sniffed = sniff_executable(entry.abspath)
-        if sniffed is not None:
+        if low.endswith(".dll"):
+            # A corrupt steam_api*.dll does not satisfy the Steam API
+            # requirement just by existing under the right name.
+            pe_info = parse_pe(entry.abspath)
+            if pe_info.error or pe_info.import_error \
+                    or pe_info.machine is None:
+                sniffed = None
+            else:
+                sniffed = ("pe", pe_info.machine)
+        if sniffed is not None and sniffed[1] is not None:
             steam_libs.append((entry, sniffed[0], sniffed[1]))
         else:
             steam_libs.append((entry, None, None))
@@ -951,6 +1253,41 @@ SECRET_SCAN_FULL_LIMIT = 4 * MIB
 SECRET_SCAN_EDGE = 512 * 1024
 
 
+def _detect_utf16(segments):
+    """Return "utf-16-le"/"utf-16-be" if the byte segments look like
+    UTF-16 text, else None.  A BOM decides outright; without one, the
+    NUL pattern of ASCII-heavy UTF-16 (every second byte zero, the
+    other side printable) is required, so ordinary binary data with
+    scattered NUL bytes is not mistaken for text."""
+    if segments and segments[0][:2] == b"\xff\xfe":
+        return "utf-16-le"
+    if segments and segments[0][:2] == b"\xfe\xff":
+        return "utf-16-be"
+    if not any(b"\x00" in segment for segment in segments):
+        return None
+    raw = b"".join(segments)
+    pairs = len(raw) // 2
+    if pairs < 8:
+        return None
+    even, odd = raw[0::2], raw[1::2]
+    printable = bytes([9, 10, 13]) + bytes(range(32, 127))
+
+    def stats(side):
+        return side.count(0), len(side) - len(
+            side.translate(None, delete=printable))
+
+    even_nul, even_print = stats(even)
+    odd_nul, odd_print = stats(odd)
+    for encoding, nul, other_nul, print_side in (
+            ("utf-16-le", odd_nul, even_nul, even_print),
+            ("utf-16-be", even_nul, odd_nul, odd_print)):
+        if nul >= 8 and nul >= pairs * 0.05 \
+                and other_nul <= max(2, nul * 0.1) \
+                and print_side >= nul * 0.7:
+            return encoding
+    return None
+
+
 def _scan_secret_content(report, entry, code="SRD013",
                          partial_code="SRD042", depot_id=None):
     if not _is_regular_file(entry.abspath):
@@ -966,14 +1303,27 @@ def _scan_secret_content(report, entry, code="SRD013",
                 head = fh.read(SECRET_SCAN_EDGE)
                 fh.seek(entry.size - SECRET_SCAN_EDGE)
                 tail = fh.read(SECRET_SCAN_EDGE)
-                raw = head + b"\n" + tail
+                segments = [head, tail]
             else:
-                raw = fh.read()
+                segments = [fh.read()]
     except OSError as exc:
         report.add("SRD040", "warning", entry.rel,
                    "cannot read file: %s" % exc)
         return
-    if b"\x00" in raw[:8192]:
+    # UTF-16 text (common for Windows config files) is full of NUL
+    # bytes but is still readable text; decode it instead of treating
+    # it as binary.  Head and tail are decoded separately so the
+    # partial-scan join cannot shift the tail out of alignment.
+    encoding = _detect_utf16(segments)
+    if encoding is None and b"\x00" in segments[0][:8192]:
+        if partial:
+            report.add(partial_code, "info", entry.rel,
+                       "secret scan did not cover this %.1f MiB "
+                       "binary file beyond its first and last "
+                       "512 KiB" % (entry.size / MIB),
+                       "Binary files are not secret-scanned; check "
+                       "large binary files for embedded secrets by "
+                       "hand.")
         return  # binary file, not text carrying a readable secret
     if partial:
         report.add(partial_code, "info", entry.rel,
@@ -988,20 +1338,41 @@ def _scan_secret_content(report, entry, code="SRD013",
     else:
         subject = "file mapped into depot %s" % depot_id
         removal = "Remove it from the depot"
+    if encoding is not None:
+        text = "\n".join(segment.decode(encoding, errors="ignore")
+                         for segment in segments).lstrip("\ufeff")
+        raw = text.encode("utf-8", errors="ignore")
+    else:
+        raw = segments[0] if len(segments) == 1 \
+            else b"\n".join(segments)
+        text = None
     candidate_kinds, candidate_assignment = _secret_candidates(raw)
     if not candidate_kinds and not candidate_assignment:
         return
-    text = raw.decode("utf-8", errors="ignore")
+    if text is None:
+        text = raw.decode("utf-8", errors="ignore")
     for kind, pattern, _keywords in SECRET_PATTERNS:
-        if kind in candidate_kinds and pattern.search(text):
+        if kind not in candidate_kinds:
+            continue
+        for match in pattern.finditer(text):
+            # Patterns that capture the credential (Bearer, URL
+            # basic-auth) skip placeholder values.
+            if pattern.groups and _looks_like_placeholder(
+                    match.group(1), quoted=True):
+                continue
             report.add(code, "error", entry.rel,
                        "%s appears to contain a %s" % (subject, kind),
                        "%s and rotate the credential; the value is "
                        "not shown here." % removal)
+            break
     if not candidate_assignment:
         return
     for match in ASSIGNMENT_RE.finditer(text):
-        if not _looks_like_placeholder(match.group(2)):
+        quoted_value = match.group(3)
+        value = quoted_value if quoted_value is not None \
+            else match.group(4)
+        if not _looks_like_placeholder(
+                value, quoted=quoted_value is not None):
             report.add(code, "error", entry.rel,
                        "%s appears to contain a hard-coded %s value"
                        % (subject, match.group(1).lower()),
@@ -1046,9 +1417,11 @@ def _check_executables(report, cfg, entries, executables, app_bundles):
 
 
 def _check_steam_api(report, cfg, executables, steam_libs):
-    if cfg["require_steam_api"] and not steam_libs:
+    valid_libs = [lib for lib in steam_libs
+                  if lib[1] is not None and lib[2] is not None]
+    if cfg["require_steam_api"] and not valid_libs:
         report.add("SRD004", "error", "",
-                   "Steam API library is missing "
+                   "Steam API library is missing or unparseable "
                    "(steam_api64.dll / libsteam_api.so / .dylib)",
                    "Copy the redistributable for your platform from the "
                    "Steamworks SDK next to the executable.")
@@ -1069,56 +1442,118 @@ def _check_steam_api(report, cfg, executables, steam_libs):
                    "executable's architecture.")
 
 
-def _check_dll_dependencies(report, entries, pe_files):
+def _check_dll_dependencies(report, entries, pe_files, executables=()):
     shipped = {}
     for e in entries:
         shipped.setdefault(e.name.lower(), []).append(e)
-    for entry, info in pe_files:
-        if info.error:
-            continue
-        importer_dir = os.path.dirname(entry.rel)
-        for dll in info.imports:
-            if is_system_dll(dll):
-                continue
-            copies = shipped.get(dll.lower(), [])
-            if not copies:
-                report.add("SRD006", "error", entry.rel,
-                           "missing DLL dependency: %s" % dll,
-                           "Ship %s next to the executable, or declare "
-                           "the matching Steam common redistributable."
-                           % dll)
-            elif not any(os.path.dirname(c.rel) == importer_dir
-                         for c in copies):
-                report.add("SRD041", "warning", entry.rel,
-                           "DLL dependency %s is shipped, but not next "
-                           "to %s (found at %s)"
-                           % (dll, entry.name,
-                              ", ".join(c.rel for c in copies)),
-                           "The Windows loader searches the importing "
-                           "file's folder first; move %s beside %s or "
-                           "make sure the game adds that folder to the "
-                           "DLL search path." % (dll, entry.name))
-        for dll in info.delay_imports:
-            if is_system_dll(dll):
-                continue
-            copies = shipped.get(dll.lower(), [])
-            if not copies:
-                report.add("SRD007", "warning", entry.rel,
-                           "missing delay-loaded DLL: %s" % dll,
-                           "It is only needed when the feature using it "
-                           "runs; ship it or guard that code path.")
-            elif not any(os.path.dirname(c.rel) == importer_dir
-                         for c in copies):
-                report.add("SRD041", "warning", entry.rel,
-                           "delay-loaded DLL %s is shipped, but not "
-                           "next to %s (found at %s)"
-                           % (dll, entry.name,
-                              ", ".join(c.rel for c in copies)),
-                           "Move %s beside %s or make sure the game "
-                           "adds that folder to the DLL search path "
-                           "before the feature runs."
-                           % (dll, entry.name))
+    pe_by_rel = {e.rel.lower(): info for e, info in pe_files}
+    # The loader searches the application (executable) folder, so a
+    # helper DLL sitting there is reachable even when the importing
+    # plugin DLL lives in a subfolder.
+    exe_dirs = {os.path.dirname(e.rel)
+                for e, kind, _arch in executables if kind == "pe"}
 
+    def copy_state(copy, importer_machine):
+        """'match' / 'mismatch' / 'invalid' for a shipped copy."""
+        info = pe_by_rel.get(copy.rel.lower())
+        if info is None or info.error or info.import_error \
+                or info.machine is None:
+            return "invalid"
+        return "match" if info.machine == importer_machine else "mismatch"
+
+    def check_one(entry, info, dll, delay):
+        if is_system_dll(dll):
+            return
+        norm = dll.replace("\\", "/").strip("/")
+        while norm.startswith("./"):
+            norm = norm[2:]
+        base = norm.rsplit("/", 1)[-1].lower()
+        importer_dir = os.path.dirname(entry.rel)
+        copies = shipped.get(base, [])
+        if "/" in norm:
+            # Path import (libs\\fmod.dll): the copy at that relative
+            # path is the one the loader is pointed at.
+            wanted = {norm.lower()}
+            if importer_dir:
+                wanted.add((importer_dir + "/" + norm).lower())
+            for exe_dir in exe_dirs:
+                if exe_dir:
+                    wanted.add((exe_dir + "/" + norm).lower())
+            preferred = [c for c in copies if c.rel.lower() in wanted]
+        else:
+            preferred = [c for c in copies
+                         if os.path.dirname(c.rel) == importer_dir
+                         or os.path.dirname(c.rel) in exe_dirs]
+        label = "delay-loaded DLL" if delay else "DLL dependency"
+        missing_code = "SRD007" if delay else "SRD006"
+        missing_sev = "warning" if delay else "error"
+
+        def report_missing(detail):
+            report.add(missing_code, missing_sev, entry.rel,
+                       "missing %s: %s%s" % (label, dll, detail),
+                       "Ship a valid %s next to the executable, or "
+                       "declare the matching Steam common "
+                       "redistributable." % base)
+
+        def report_mismatch(candidates):
+            found = ", ".join(
+                "%s (%s)" % (c.rel, arch_label(
+                    "pe", pe_by_rel[c.rel.lower()].machine))
+                for c in candidates)
+            report.add("SRD005", "error", entry.rel,
+                       "architecture mismatch: %s is %s but the "
+                       "shipped %s is a different architecture "
+                       "(found at %s)"
+                       % (entry.name, arch_label("pe", info.machine),
+                          dll, found),
+                       "Ship the %s build that matches %s; the "
+                       "Windows loader fails with 0xc000007b on a "
+                       "mismatched DLL." % (base, entry.name))
+
+        # A copy in a loader-searched folder shadows copies elsewhere:
+        # judge those first.
+        pool = preferred if preferred else copies
+        states = [(c, copy_state(c, info.machine)) for c in pool]
+        if any(state == "match" for _c, state in states):
+            if not preferred:
+                report.add("SRD041", "warning", entry.rel,
+                           "%s %s is shipped, but not next to %s or "
+                           "the executable (found at %s)"
+                           % (label, dll, entry.name,
+                              ", ".join(c.rel for c in copies)),
+                           "The Windows loader searches the "
+                           "executable's and the importing file's "
+                           "folders first; move %s beside one of "
+                           "them or make sure the game adds that "
+                           "folder to the DLL search path."
+                           % base)
+            return
+        mismatched = [c for c, state in states if state == "mismatch"]
+        if mismatched:
+            report_mismatch(mismatched)
+        elif copies:
+            report_missing(" (the shipped copy is not a parseable "
+                           "PE file)")
+        else:
+            report_missing("")
+
+    for entry, info in pe_files:
+        if info.error or info.machine is None:
+            continue
+        seen = set()
+        for dll in info.imports:
+            key = dll.replace("\\", "/").lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            check_one(entry, info, dll, delay=False)
+        seen = set()
+        for dll in info.delay_imports:
+            key = dll.replace("\\", "/").lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            check_one(entry, info, dll, delay=True)
 
 def _check_duplicates(report, entries):
     by_size = {}
@@ -1184,6 +1619,18 @@ OLD_ASSET_SIZES = {
 }
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
 TRAILER_EXTS = {".mp4", ".mov", ".wmv"}
+# Documents that merely mention the trailer (trailer_notes.txt,
+# trailer_script.docx) are not trailer containers.
+DOCUMENT_EXTS = {".txt", ".md", ".doc", ".docx", ".pdf", ".rtf",
+                 ".odt", ".pages", ".xls", ".xlsx", ".ppt", ".pptx",
+                 ".csv", ".json", ".xml", ".html", ".htm", ".srt",
+                 ".vtt", ".ass", ".log"}
+# Store-description ("About This Game") assets: Valve accepts PNG,
+# JPG, GIF, WEBP, MP4 and WEBM, recommends 1170px wide (780 logical
+# px at 150% DPI) up to 4096px, animations up to 12 seconds, each
+# image under 5 MB, and screenshots plus GIFs under 15 MB in total.
+DESCRIPTION_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+DESCRIPTION_VIDEO_EXTS = {".mp4", ".webm"}
 ASF_HEADER_GUID = bytes.fromhex("3026b2758e66cf11a6d900aa0062ce6c")
 # ASF object GUIDs in on-disk (mixed-endian) byte order.
 ASF_DATA_GUID = bytes.fromhex("3626b2758e66cf11a6d900aa0062ce6c")
@@ -1223,6 +1670,19 @@ class TrailerInfo:
     # alone cannot tell AAC from MP3.
     audio_object_type: object = None
     sample_rate: object = None
+    # Every video/audio track, in file order. The scalar fields
+    # above mirror the first track of each kind for callers that
+    # only need one (description assets); the trailer checks walk
+    # these lists so a bad second track cannot hide behind a good
+    # first one.
+    video_tracks: list = field(default_factory=list)
+    audio_tracks: list = field(default_factory=list)
+    # Fragmented MP4 (mvex/moof): duration and fps are estimated
+    # from fragment headers instead of the (often empty) moov.
+    fragmented: bool = False
+    # File bytes that carry media/metadata, excluding free/skip
+    # padding boxes and trailing zero padding, for bitrate maths.
+    media_bytes: object = None
 
 
 def _mp4_boxes(fh, start, end, depth, state, track, parent=None):
@@ -1241,7 +1701,15 @@ def _mp4_boxes(fh, start, end, depth, state, track, parent=None):
         if count > 100000:
             raise ValueError("too many boxes")
         if end - pos < 8:
-            raise ValueError("truncated box header")
+            # A short all-zero tail is appended padding, not a
+            # truncated box; it must not inflate the bitrate.
+            fh.seek(pos)
+            tail = fh.read(end - pos)
+            if tail.strip(b"\x00"):
+                raise ValueError("truncated box header")
+            state["padding_bytes"] = state.get("padding_bytes", 0) \
+                + (end - pos)
+            break
         fh.seek(pos)
         header = fh.read(8)
         if len(header) < 8:
@@ -1258,16 +1726,42 @@ def _mp4_boxes(fh, start, end, depth, state, track, parent=None):
             size = end - pos
         if size < header_len or pos + size > end:
             raise ValueError("box size out of range")
+        if box_type == b"\x00\x00\x00\x00":
+            # Zero padding appended after the last real box.
+            fh.seek(pos)
+            remaining = end - pos
+            while remaining:
+                chunk = fh.read(min(remaining, MIB))
+                if not chunk or chunk.strip(b"\x00"):
+                    raise ValueError("zero box type")
+                remaining -= len(chunk)
+            state["padding_bytes"] = state.get("padding_bytes", 0) \
+                + (end - pos)
+            break
         payload_start = pos + header_len
         payload_len = size - header_len
+        if box_type in (b"free", b"skip", b"wide"):
+            state["padding_bytes"] = state.get("padding_bytes", 0) \
+                + size
+        if box_type in (b"mvex", b"moof"):
+            state["fragmented"] = True
         containers = {b"moov", b"trak", b"mdia", b"minf", b"stbl",
-                      b"edts", b"dinf", b"udta"}
+                      b"edts", b"dinf", b"udta", b"mvex", b"moof",
+                      b"traf"}
         if box_type in containers:
             if box_type == b"moov":
                 state["saw_moov"] = True
-            child_track = {} if box_type == b"trak" else track
             if box_type == b"trak":
+                child_track = {}
                 state["tracks"].append(child_track)
+            elif box_type == b"traf":
+                child_track = {"samples": 0, "explicit_duration": 0,
+                               "missing_duration_samples": 0}
+                state.setdefault("fragments", []).append(child_track)
+            elif box_type in (b"mvex", b"moof"):
+                child_track = None
+            else:
+                child_track = track
             _mp4_boxes(fh, payload_start, pos + size, depth + 1,
                        state, child_track, parent=box_type)
         elif box_type == b"meta":
@@ -1276,7 +1770,8 @@ def _mp4_boxes(fh, start, end, depth, state, track, parent=None):
             _mp4_boxes(fh, payload_start + 4, pos + size, depth + 1,
                        state, track, parent=box_type)
         elif box_type in (b"mvhd", b"tkhd", b"mdhd", b"hdlr",
-                          b"stsd", b"stts"):
+                          b"stsd", b"stts", b"mehd", b"trex",
+                          b"tfhd", b"tfdt", b"trun"):
             if payload_len > 16 * MIB:
                 raise ValueError("metadata box too large")
             fh.seek(payload_start)
@@ -1360,6 +1855,7 @@ def _mp4_leaf(box_type, payload, state, track, parent=None):
             timescale, duration = struct.unpack_from(">II", payload, 12)
         if timescale:
             state["duration"] = duration / timescale
+            state["movie_timescale"] = timescale
     elif box_type == b"tkhd":
         if len(payload) < 8:
             raise ValueError("short tkhd")
@@ -1368,6 +1864,12 @@ def _mp4_leaf(box_type, payload, state, track, parent=None):
         if track is not None:
             track["width"] = width >> 16
             track["height"] = height >> 16
+            # Track ID follows the creation/modification times;
+            # fragmented files key their traf boxes by it.
+            id_offset = 20 if payload[0] == 1 else 12
+            if len(payload) >= id_offset + 4:
+                (track["track_id"],) = struct.unpack_from(
+                    ">I", payload, id_offset)
     elif box_type == b"mdhd":
         if len(payload) < 24:
             raise ValueError("short mdhd")
@@ -1403,14 +1905,116 @@ def _mp4_leaf(box_type, payload, state, track, parent=None):
         if entry_type == b"mp4a":
             track["audio_object_type"] = _esds_object_type(
                 payload[8:8 + entry_size])
-        # Audio sample entry: sample rate is a 16.16 fixed-point value
-        # 24 bytes into the entry body (after size/type/reserved/etc).
+        # Audio sample entry: the ISO layout carries the sample
+        # rate as a 16.16 fixed-point value at entry offset 32.
         # The layout is shared by audio codecs (mp4a, ac-3, ...), so
         # read it regardless of codec; only the sound track's rate is
         # used, so a video entry's bytes here are harmless.
         if entry_size >= 36:
-            (rate,) = struct.unpack_from(">I", payload, 8 + 32)
+            entry = payload[8:8 + entry_size]
+            (rate,) = struct.unpack_from(">I", entry, 32)
             track["sample_rate"] = rate >> 16
+            (version,) = struct.unpack_from(">H", entry, 16)
+            if version == 2 and entry_size >= 48:
+                # QuickTime version-2 sound description (lpcm):
+                # offset 32 holds a placeholder 1.0 and the real
+                # rate is a float64 at offset 40.
+                (float_rate,) = struct.unpack_from(">d", entry, 40)
+                if math.isfinite(float_rate) and float_rate > 0:
+                    track["sample_rate"] = int(round(float_rate))
+            elif version in (0, 1):
+                # Classic QuickTime sound descriptions put the
+                # 16.16 rate at offset 30 instead. Trust it only
+                # when the ISO offset does not hold a plausible
+                # rate, so ISO entries keep their reading.
+                (qt_rate,) = struct.unpack_from(">I", entry, 30)
+                qt_rate >>= 16
+                if (8000 <= qt_rate <= 384000
+                        and not 8000 <= track["sample_rate"] <= 384000):
+                    track["sample_rate"] = qt_rate
+    elif box_type == b"mehd":
+        # Fragmented MP4 movie duration, in movie timescale units.
+        if len(payload) < 4:
+            raise ValueError("short mehd")
+        if payload[0] == 1:
+            if len(payload) < 12:
+                raise ValueError("short mehd v1")
+            (state["mehd_duration_ticks"],) = struct.unpack_from(
+                ">Q", payload, 4)
+        else:
+            if len(payload) < 8:
+                raise ValueError("short mehd")
+            (state["mehd_duration_ticks"],) = struct.unpack_from(
+                ">I", payload, 4)
+    elif box_type == b"trex":
+        if len(payload) < 24:
+            raise ValueError("short trex")
+        track_id, default_duration = struct.unpack_from(
+            ">I4xI", payload, 4)
+        state.setdefault("trex_defaults", {})[track_id] = \
+            default_duration
+    elif box_type == b"tfhd":
+        if track is None:
+            return
+        if len(payload) < 8:
+            raise ValueError("short tfhd")
+        flags = int.from_bytes(payload[1:4], "big")
+        (track["track_id"],) = struct.unpack_from(">I", payload, 4)
+        pos = 8
+        if flags & 0x000001:      # base-data-offset-present
+            pos += 8
+        if flags & 0x000002:      # sample-description-index-present
+            pos += 4
+        if flags & 0x000008:      # default-sample-duration-present
+            if pos + 4 > len(payload):
+                raise ValueError("short tfhd defaults")
+            (track["default_duration"],) = struct.unpack_from(
+                ">I", payload, pos)
+    elif box_type == b"tfdt":
+        if track is None:
+            return
+        if len(payload) < 4:
+            raise ValueError("short tfdt")
+        if payload[0] == 1:
+            if len(payload) < 12:
+                raise ValueError("short tfdt v1")
+            (track["base_decode_time"],) = struct.unpack_from(
+                ">Q", payload, 4)
+        else:
+            if len(payload) < 8:
+                raise ValueError("short tfdt")
+            (track["base_decode_time"],) = struct.unpack_from(
+                ">I", payload, 4)
+    elif box_type == b"trun":
+        if track is None:
+            return
+        if len(payload) < 8:
+            raise ValueError("short trun")
+        flags = int.from_bytes(payload[1:4], "big")
+        (sample_count,) = struct.unpack_from(">I", payload, 4)
+        pos = 8
+        if flags & 0x000001:      # data-offset-present
+            pos += 4
+        if flags & 0x000004:      # first-sample-flags-present
+            pos += 4
+        fields = [bool(flags & bit) for bit in
+                  (0x000100, 0x000200, 0x000400, 0x000800)]
+        stride = 4 * sum(fields)
+        if pos > len(payload) or \
+                sample_count * stride > len(payload) - pos:
+            raise ValueError("trun samples out of range")
+        track["samples"] = track.get("samples", 0) + sample_count
+        if fields[0]:
+            total = 0
+            for index in range(sample_count):
+                (duration,) = struct.unpack_from(
+                    ">I", payload, pos + index * stride)
+                total += duration
+            track["explicit_duration"] = \
+                track.get("explicit_duration", 0) + total
+        else:
+            track["missing_duration_samples"] = \
+                track.get("missing_duration_samples", 0) + sample_count
     elif box_type == b"stts":
         if len(payload) < 8:
             raise ValueError("short stts")
@@ -1430,7 +2034,9 @@ def trailer_info(path, size):
     """Parse MP4/MOV metadata; return TrailerInfo or None if corrupt."""
     if not _is_regular_file(path) or size < 8:
         return None
-    state = {"tracks": [], "duration": None, "saw_moov": False}
+    state = {"tracks": [], "duration": None, "saw_moov": False,
+             "fragments": [], "padding_bytes": 0,
+             "fragmented": False}
     try:
         with open(path, "rb") as fh:
             _mp4_boxes(fh, 0, size, 0, state, None)
@@ -1438,26 +2044,429 @@ def trailer_info(path, size):
         return None
     if not state["saw_moov"]:
         return None
-    info = TrailerInfo(duration=state["duration"])
+    # Fragmented MP4 (OBS and friends): the moov often declares a
+    # zero duration and no samples, so duration/fps come from the
+    # moof fragment headers. Each traf contributes its sample
+    # count and duration (explicit trun durations, else the tfhd
+    # or trex default) starting at its tfdt decode time.
+    trex_defaults = state.get("trex_defaults", {})
+    tracks_by_id = {track.get("track_id"): track
+                    for track in state["tracks"]
+                    if track.get("track_id") is not None}
+    for fragment in state["fragments"]:
+        track = tracks_by_id.get(fragment.get("track_id"))
+        if track is None and len(state["tracks"]) == 1:
+            track = state["tracks"][0]
+        if track is None:
+            continue
+        default = fragment.get("default_duration") or \
+            trex_defaults.get(fragment.get("track_id")) or 0
+        ticks = fragment.get("explicit_duration", 0) + \
+            fragment.get("missing_duration_samples", 0) * default
+        track["fragment_samples"] = \
+            track.get("fragment_samples", 0) + \
+            fragment.get("samples", 0)
+        if ticks:
+            end_ticks = fragment.get("base_decode_time", 0) + ticks
+            track["fragment_end_ticks"] = max(
+                track.get("fragment_end_ticks", 0), end_ticks)
+            track["fragment_ticks"] = \
+                track.get("fragment_ticks", 0) + ticks
+    durations = []
+    if state["duration"]:
+        durations.append(state["duration"])
+    if state.get("mehd_duration_ticks") and \
+            state.get("movie_timescale"):
+        durations.append(state["mehd_duration_ticks"]
+                         / state["movie_timescale"])
+    info = TrailerInfo(fragmented=state["fragmented"],
+                       media_bytes=max(
+                           0, size - state["padding_bytes"]))
     for track in state["tracks"]:
+        timescale = track.get("timescale")
+        track_duration = track.get("duration") or None
+        if timescale and track.get("fragment_end_ticks"):
+            track_duration = max(
+                track_duration or 0,
+                track["fragment_end_ticks"] / timescale)
+        if track_duration:
+            durations.append(track_duration)
         handler = track.get("handler")
         if handler == b"vide" or (handler is None
                                   and track.get("width")):
-            if info.width is None and track.get("width"):
-                info.width = track["width"]
-                info.height = track.get("height")
-                info.video_codec = track.get("codec")
-                samples = track.get("samples")
-                duration = track.get("duration") or info.duration
-                if samples and duration:
-                    info.fps = samples / duration
+            samples = track.get("samples") or \
+                track.get("fragment_samples")
+            fps = None
+            if samples and track_duration:
+                fps = samples / track_duration
+            elif samples and timescale and \
+                    track.get("fragment_ticks"):
+                fps = samples / (track["fragment_ticks"] / timescale)
+            info.video_tracks.append({
+                "width": track.get("width"),
+                "height": track.get("height"),
+                "codec": track.get("codec"),
+                "fps": fps,
+                "duration": track_duration,
+            })
         elif handler == b"soun":
-            if info.audio_codec is None:
-                info.audio_codec = track.get("codec")
-                info.audio_object_type = track.get(
-                    "audio_object_type")
-                info.sample_rate = track.get("sample_rate")
+            info.audio_tracks.append({
+                "codec": track.get("codec"),
+                "audio_object_type": track.get(
+                    "audio_object_type"),
+                "sample_rate": track.get("sample_rate"),
+                "duration": track_duration,
+            })
+    if durations:
+        info.duration = max(durations)
+    # Scalar fields mirror the first track of each kind.
+    if info.video_tracks:
+        first = info.video_tracks[0]
+        info.width = first["width"]
+        info.height = first["height"]
+        info.video_codec = first["codec"]
+        info.fps = first["fps"]
+    if info.audio_tracks:
+        first = info.audio_tracks[0]
+        info.audio_codec = first["codec"]
+        info.audio_object_type = first["audio_object_type"]
+        info.sample_rate = first["sample_rate"]
     return info
+
+
+# EBML element IDs used by the WEBM metadata parser. IDs keep their
+# vint marker bits, unlike element sizes.
+EBML_HEADER_ID = 0x1A45DFA3
+EBML_DOCTYPE_ID = 0x4282
+EBML_SEGMENT_ID = 0x18538067
+EBML_SEEK_HEAD_ID = 0x114D9B74
+EBML_SEEK_ID = 0x4DBB
+EBML_SEEK_TARGET_ID = 0x53AB
+EBML_SEEK_POSITION_ID = 0x53AC
+EBML_INFO_ID = 0x1549A966
+EBML_TIMESTAMP_SCALE_ID = 0x2AD7B1
+EBML_DURATION_ID = 0x4489
+EBML_TRACKS_ID = 0x1654AE6B
+EBML_TRACK_ENTRY_ID = 0xAE
+EBML_TRACK_TYPE_ID = 0x83
+EBML_CODEC_ID = 0x86
+EBML_VIDEO_ID = 0xE0
+EBML_PIXEL_WIDTH_ID = 0xB0
+EBML_PIXEL_HEIGHT_ID = 0xBA
+EBML_CLUSTER_ID = 0x1F43B675
+EBML_VOID_ID = 0xEC
+EBML_CRC_ID = 0xBF
+
+
+def _ebml_vint(fh, pos, end, for_id):
+    """Read one EBML variable-length integer at pos.
+
+    Element IDs keep the marker bit; element sizes strip it, and an
+    all-ones size means "unknown". Raises ValueError on truncation
+    or an invalid leading byte.
+    """
+    if pos >= end:
+        raise ValueError("truncated EBML vint")
+    fh.seek(pos)
+    raw = fh.read(min(8, end - pos))
+    if not raw or raw[0] == 0:
+        raise ValueError("invalid EBML vint")
+    length = 1
+    mask = 0x80
+    while not raw[0] & mask:
+        length += 1
+        mask >>= 1
+    if for_id and length > 4:
+        raise ValueError("EBML element ID too long")
+    if len(raw) < length:
+        raise ValueError("truncated EBML vint")
+    raw = raw[:length]
+    if for_id:
+        return int.from_bytes(raw, "big"), length
+    value = raw[0] & (mask - 1)
+    for byte in raw[1:]:
+        value = (value << 8) | byte
+    if value == (1 << (7 * length)) - 1:
+        return None, length
+    return value, length
+
+
+def _ebml_element(fh, pos, end):
+    """Read an element header; return (id, body_start, body_end,
+    unknown_size). A known size must fit inside the parent range;
+    an unknown size extends to the parent end and the caller
+    decides whether that is acceptable for the element."""
+    element_id, id_len = _ebml_vint(fh, pos, end, True)
+    size, size_len = _ebml_vint(fh, pos + id_len, end, False)
+    body_start = pos + id_len + size_len
+    if body_start > end:
+        raise ValueError("EBML element header overruns parent")
+    if size is None:
+        return element_id, body_start, end, True
+    if size > end - body_start:
+        raise ValueError("EBML element size overruns parent")
+    return element_id, body_start, body_start + size, False
+
+
+def _ebml_children(fh, start, end):
+    pos = start
+    count = 0
+    while pos < end:
+        count += 1
+        if count > 100000:
+            raise ValueError("too many EBML elements")
+        element_id, body_start, body_end, unknown = _ebml_element(
+            fh, pos, end)
+        yield element_id, body_start, body_end, unknown
+        pos = body_end
+
+
+def _ebml_leaf(fh, start, end, limit):
+    if end - start > limit:
+        raise ValueError("EBML leaf element too large")
+    fh.seek(start)
+    raw = fh.read(end - start)
+    if len(raw) != end - start:
+        raise ValueError("truncated EBML leaf element")
+    return raw
+
+
+def _ebml_uint(fh, start, end):
+    raw = _ebml_leaf(fh, start, end, 8)
+    return int.from_bytes(raw, "big") if raw else 0
+
+
+def _ebml_float(fh, start, end):
+    raw = _ebml_leaf(fh, start, end, 8)
+    if len(raw) == 4:
+        return struct.unpack(">f", raw)[0]
+    if len(raw) == 8:
+        return struct.unpack(">d", raw)[0]
+    raise ValueError("bad EBML float size")
+
+
+def _ebml_string(fh, start, end):
+    raw = _ebml_leaf(fh, start, end, 1024)
+    try:
+        return raw.decode("ascii").rstrip("\x00")
+    except UnicodeDecodeError:
+        raise ValueError("non-ASCII EBML string")
+
+
+def _parse_ebml_header(fh, start, end):
+    doc_type = None
+    for element_id, body_start, body_end, unknown in _ebml_children(
+            fh, start, end):
+        if unknown:
+            raise ValueError("unknown-size element in EBML header")
+        if element_id == EBML_DOCTYPE_ID:
+            doc_type = _ebml_string(fh, body_start, body_end)
+    if doc_type != "webm":
+        raise ValueError("EBML DocType is not webm")
+
+
+def _parse_ebml_info(fh, start, end, state):
+    for element_id, body_start, body_end, unknown in _ebml_children(
+            fh, start, end):
+        if unknown:
+            raise ValueError("unknown-size element in Info")
+        if element_id == EBML_TIMESTAMP_SCALE_ID:
+            scale = _ebml_uint(fh, body_start, body_end)
+            if not 0 < scale <= 10 ** 12:
+                raise ValueError("bad TimestampScale")
+            state["timestamp_scale"] = scale
+        elif element_id == EBML_DURATION_ID:
+            duration = _ebml_float(fh, body_start, body_end)
+            if not math.isfinite(duration) or duration < 0:
+                raise ValueError("bad Duration")
+            state["duration_raw"] = duration
+
+
+def _parse_ebml_video(fh, start, end, track):
+    for element_id, body_start, body_end, unknown in _ebml_children(
+            fh, start, end):
+        if unknown:
+            raise ValueError("unknown-size element in Video")
+        if element_id == EBML_PIXEL_WIDTH_ID:
+            track["width"] = _ebml_uint(fh, body_start, body_end)
+        elif element_id == EBML_PIXEL_HEIGHT_ID:
+            track["height"] = _ebml_uint(fh, body_start, body_end)
+
+
+def _parse_ebml_track_entry(fh, start, end):
+    track = {}
+    for element_id, body_start, body_end, unknown in _ebml_children(
+            fh, start, end):
+        if unknown:
+            raise ValueError("unknown-size element in TrackEntry")
+        if element_id == EBML_TRACK_TYPE_ID:
+            track["type"] = _ebml_uint(fh, body_start, body_end)
+        elif element_id == EBML_CODEC_ID:
+            track["codec"] = _ebml_string(fh, body_start, body_end)
+        elif element_id == EBML_VIDEO_ID:
+            _parse_ebml_video(fh, body_start, body_end, track)
+    return track
+
+
+def _parse_ebml_tracks(fh, start, end, state):
+    for element_id, body_start, body_end, unknown in _ebml_children(
+            fh, start, end):
+        if unknown:
+            raise ValueError("unknown-size element in Tracks")
+        if element_id != EBML_TRACK_ENTRY_ID:
+            continue
+        track = _parse_ebml_track_entry(fh, body_start, body_end)
+        is_video = track.get("type") == 1 or (
+            "type" not in track and track.get("width"))
+        if is_video and track.get("width") and not state.get("width"):
+            state["width"] = track["width"]
+            state["height"] = track.get("height") or None
+            state["video_codec"] = track.get("codec")
+
+
+def _parse_ebml_seek_head(fh, start, end, positions):
+    for element_id, body_start, body_end, unknown in _ebml_children(
+            fh, start, end):
+        if unknown:
+            raise ValueError("unknown-size element in SeekHead")
+        if element_id != EBML_SEEK_ID:
+            continue
+        target_id = None
+        target_pos = None
+        for child_id, child_start, child_end, child_unknown in \
+                _ebml_children(fh, body_start, body_end):
+            if child_unknown:
+                raise ValueError("unknown-size element in Seek")
+            if child_id == EBML_SEEK_TARGET_ID:
+                raw = _ebml_leaf(fh, child_start, child_end, 4)
+                if not raw or raw[0] == 0:
+                    raise ValueError("bad SeekID")
+                length = 1
+                mask = 0x80
+                while not raw[0] & mask:
+                    length += 1
+                    mask >>= 1
+                if length != len(raw):
+                    raise ValueError("bad SeekID length")
+                target_id = int.from_bytes(raw, "big")
+            elif child_id == EBML_SEEK_POSITION_ID:
+                target_pos = _ebml_uint(fh, child_start, child_end)
+        if target_id in (EBML_INFO_ID, EBML_TRACKS_ID) \
+                and target_pos is not None \
+                and target_id not in positions:
+            positions[target_id] = target_pos
+
+
+def _parse_ebml_seek_target(fh, segment_start, segment_end,
+                            expected_id, relative_pos, state):
+    pos = segment_start + relative_pos
+    if not segment_start <= pos < segment_end:
+        raise ValueError("SeekPosition out of range")
+    element_id, body_start, body_end, unknown = _ebml_element(
+        fh, pos, segment_end)
+    if element_id != expected_id or unknown:
+        raise ValueError("SeekPosition does not point at its element")
+    if expected_id == EBML_INFO_ID:
+        _parse_ebml_info(fh, body_start, body_end, state)
+    else:
+        _parse_ebml_tracks(fh, body_start, body_end, state)
+
+
+def _ebml_metadata_complete(state):
+    return bool(state.get("width")) \
+        and state.get("duration_raw") is not None
+
+
+def _parse_ebml_segment(fh, start, end, state):
+    seek_positions = {}
+    for element_id, body_start, body_end, unknown in _ebml_children(
+            fh, start, end):
+        if element_id == EBML_SEEK_HEAD_ID:
+            if unknown:
+                raise ValueError("unknown-size SeekHead")
+            _parse_ebml_seek_head(fh, body_start, body_end,
+                                  seek_positions)
+        elif element_id == EBML_INFO_ID:
+            if unknown:
+                raise ValueError("unknown-size Info")
+            _parse_ebml_info(fh, body_start, body_end, state)
+        elif element_id == EBML_TRACKS_ID:
+            if unknown:
+                raise ValueError("unknown-size Tracks")
+            _parse_ebml_tracks(fh, body_start, body_end, state)
+        elif element_id == EBML_CLUSTER_ID:
+            if unknown:
+                # An unknown-size Cluster runs to the end of the
+                # Segment, so metadata after it is only reachable
+                # through the SeekHead. Without one, whatever was
+                # already read stands (a missing Duration stays
+                # unknown rather than becoming a parse failure).
+                for target_id, missing in (
+                        (EBML_INFO_ID,
+                         state.get("duration_raw") is None),
+                        (EBML_TRACKS_ID, not state.get("width"))):
+                    if missing and target_id in seek_positions:
+                        _parse_ebml_seek_target(
+                            fh, start, end, target_id,
+                            seek_positions[target_id], state)
+                return
+            # Known-size Cluster: skip the media data by size.
+        elif unknown:
+            raise ValueError("unknown-size Segment child")
+        if _ebml_metadata_complete(state):
+            return
+
+
+def webm_info(path, size):
+    """Parse WEBM/EBML metadata; return TrailerInfo or None.
+
+    Width comes from the first video track's PixelWidth and the
+    duration from Info/Duration scaled by TimestampScale (a
+    missing Duration leaves the length unknown, not corrupt).
+    Every element size is checked against its parent range and
+    Cluster media data is skipped by size, never read.
+    """
+    if not _is_regular_file(path) or size < 4:
+        return None
+    state = {"timestamp_scale": 1000000}
+    try:
+        with open(path, "rb") as fh:
+            pos = 0
+            saw_header = False
+            saw_segment = False
+            while pos < size and not saw_segment:
+                element_id, body_start, body_end, unknown = \
+                    _ebml_element(fh, pos, size)
+                if not saw_header:
+                    if element_id != EBML_HEADER_ID or unknown:
+                        raise ValueError("missing EBML header")
+                    _parse_ebml_header(fh, body_start, body_end)
+                    saw_header = True
+                elif element_id == EBML_SEGMENT_ID:
+                    _parse_ebml_segment(fh, body_start, body_end,
+                                        state)
+                    saw_segment = True
+                elif element_id in (EBML_VOID_ID, EBML_CRC_ID):
+                    if unknown:
+                        raise ValueError("unknown-size top element")
+                else:
+                    raise ValueError("unexpected top-level element")
+                pos = body_end
+            if not saw_segment:
+                raise ValueError("missing Segment")
+    except (OSError, ValueError, struct.error):
+        return None
+    if not state.get("width"):
+        return None
+    duration = None
+    if state.get("duration_raw") is not None:
+        duration = state["duration_raw"] \
+            * state["timestamp_scale"] / 1_000_000_000
+        if not math.isfinite(duration):
+            return None
+    return TrailerInfo(duration=duration, width=state["width"],
+                       height=state.get("height"),
+                       video_codec=state.get("video_codec"))
 
 
 def _asf_packet_fps(fh, data_start, data_end, total_packets,
@@ -1629,18 +2638,18 @@ def asf_trailer_info(path, size):
     """Parse WMV/ASF metadata; return TrailerInfo or None if corrupt.
 
     Resolution, codecs and sample rate come from the header's
-    Stream Properties objects, duration from File Properties (Send
-    Duration, which excludes preroll), and fps from a bounded scan
-    of data-packet presentation times. Every size field is checked
-    against its enclosing object so fuzzed files cannot send the
-    walker out of bounds.
+    Stream Properties objects, duration from File Properties (the
+    longer of Send Duration and Play Duration minus preroll, so
+    the bitrate is not flattered by a short send window), and fps
+    from a bounded scan of data-packet presentation times. Every
+    size field is checked against its enclosing object so fuzzed
+    files cannot send the walker out of bounds.
     """
     if not _is_regular_file(path) or size < 30:
         return None
-    info = TrailerInfo()
+    info = TrailerInfo(media_bytes=size)
     packet_size = None
     total_packets = 0
-    video_stream = None
     try:
         with open(path, "rb") as fh:
             header = fh.read(30)
@@ -1680,13 +2689,17 @@ def asf_trailer_info(path, size):
                     (_flags, min_packet, max_packet,
                      _max_bitrate) = struct.unpack_from(
                         "<IIII", payload, 64)
+                    candidates = []
                     if send_duration:
-                        info.duration = send_duration / 10_000_000
-                    elif play_duration:
+                        candidates.append(
+                            send_duration / 10_000_000)
+                    if play_duration:
                         duration = (play_duration / 10_000_000
                                     - preroll / 1000)
                         if duration > 0:
-                            info.duration = duration
+                            candidates.append(duration)
+                    if candidates:
+                        info.duration = max(candidates)
                     if min_packet and min_packet == max_packet:
                         packet_size = min_packet
                 elif guid == ASF_STREAM_PROPERTIES_GUID:
@@ -1707,36 +2720,39 @@ def asf_trailer_info(path, size):
                         return None
                     type_data = payload[54:54 + type_len]
                     if stream_type == ASF_VIDEO_MEDIA_GUID:
-                        if info.width is None:
-                            if type_len < 11 + 20:
-                                return None
-                            width, height = struct.unpack_from(
-                                "<II", type_data, 0)
-                            (format_size,) = struct.unpack_from(
-                                "<H", type_data, 9)
-                            if (format_size < 20
-                                    or 11 + format_size > type_len):
-                                return None
-                            bi_width, bi_height = \
-                                struct.unpack_from(
-                                    "<ii", type_data, 11 + 4)
-                            info.width = width or abs(bi_width)
-                            info.height = height or abs(bi_height)
-                            fourcc = type_data[11 + 16:11 + 20]
-                            info.video_codec = fourcc.decode(
-                                "ascii", "replace").strip("\x00")
-                            video_stream = stream_flags & 0x7F
+                        if type_len < 11 + 20:
+                            return None
+                        width, height = struct.unpack_from(
+                            "<II", type_data, 0)
+                        (format_size,) = struct.unpack_from(
+                            "<H", type_data, 9)
+                        if (format_size < 20
+                                or 11 + format_size > type_len):
+                            return None
+                        bi_width, bi_height = struct.unpack_from(
+                            "<ii", type_data, 11 + 4)
+                        fourcc = type_data[11 + 16:11 + 20]
+                        info.video_tracks.append({
+                            "width": width or abs(bi_width),
+                            "height": height or abs(bi_height),
+                            "codec": fourcc.decode(
+                                "ascii", "replace").strip("\x00"),
+                            "fps": None,
+                            "stream": stream_flags & 0x7F,
+                        })
                     elif stream_type == ASF_AUDIO_MEDIA_GUID:
-                        if info.audio_codec is None:
-                            if type_len < 14:
-                                return None
-                            (format_tag, _channels,
-                             sample_rate) = struct.unpack_from(
-                                "<HHI", type_data, 0)
-                            info.audio_codec = ASF_AUDIO_CODECS.get(
+                        if type_len < 14:
+                            return None
+                        (format_tag, _channels,
+                         sample_rate) = struct.unpack_from(
+                            "<HHI", type_data, 0)
+                        info.audio_tracks.append({
+                            "codec": ASF_AUDIO_CODECS.get(
                                 format_tag,
-                                "WAVE format 0x%04x" % format_tag)
-                            info.sample_rate = sample_rate
+                                "WAVE format 0x%04x" % format_tag),
+                            "audio_object_type": None,
+                            "sample_rate": sample_rate,
+                        })
                 pos += object_size
                 seen += 1
             if seen != object_count:
@@ -1754,17 +2770,29 @@ def asf_trailer_info(path, size):
                         "<Q", data_header, 40)
                     if (50 <= data_size
                             and header_size + data_size <= size):
+                        # Anything past the Data Object is appended
+                        # padding; it must not inflate the bitrate.
+                        info.media_bytes = header_size + data_size
                         if not total_packets:
                             total_packets = declared_packets
-                        info.fps = _asf_packet_fps(
-                            fh, header_size + 50,
-                            header_size + data_size,
-                            total_packets, packet_size,
-                            video_stream)
+                        for track in info.video_tracks:
+                            track["fps"] = _asf_packet_fps(
+                                fh, header_size + 50,
+                                header_size + data_size,
+                                total_packets, packet_size,
+                                track["stream"])
     except (OSError, ValueError, struct.error):
         return None
-    if not info.width or not info.height:
-        return None
+    if info.video_tracks:
+        first = info.video_tracks[0]
+        info.width = first["width"]
+        info.height = first["height"]
+        info.video_codec = first["codec"]
+        info.fps = first["fps"]
+    if info.audio_tracks:
+        first = info.audio_tracks[0]
+        info.audio_codec = first["codec"]
+        info.sample_rate = first["sample_rate"]
     return info
 
 
@@ -1782,94 +2810,406 @@ def _check_trailer(report, full, rel, ext, size):
     else:
         info = trailer_info(full, size)
         structure = "MP4/MOV"
-    if info is None or not info.width or not info.height:
+    if info is None or not info.video_tracks or \
+            not any(track.get("width") and track.get("height")
+                    for track in info.video_tracks):
         report.add("SRD046", "warning", rel,
                    "cannot parse trailer metadata (corrupt or "
                    "unsupported %s structure)" % structure,
                    "Re-export as .mp4 (H.264 video, AAC audio) and "
                    "check it plays.")
         return
-    if info.width > 1920 or info.height > 1080:
-        report.add("SRD047", "warning", rel,
-                   "trailer is %dx%d, over Steam's 1920x1080 maximum"
-                   % (info.width, info.height),
-                   "Export at 1920x1080 or smaller.")
-    ratio = info.width / info.height
-    if abs(ratio - 16 / 9) > 0.02 and abs(ratio - 4 / 3) > 0.02:
-        report.add("SRD048", "warning", rel,
-                   "trailer aspect ratio %.2f:1 is neither 16:9 "
-                   "(preferred) nor 4:3" % ratio,
-                   "Export at 16:9, e.g. 1920x1080 or 1280x720.")
-    if info.fps is not None and min(abs(info.fps - 30),
-                                    abs(info.fps - 60)) > 0.75:
-        report.add("SRD049", "warning", rel,
-                   "trailer frame rate is about %.2f fps; Steam "
-                   "expects 30/29.97 or 60/59.94" % info.fps,
-                   "Export at 30 or 60 fps.")
+    # Every track is checked: a conforming first track must not
+    # hide an oversized, off-rate or wrong-codec second one.
+    for index, track in enumerate(info.video_tracks, 1):
+        label = "trailer" if len(info.video_tracks) == 1 else \
+            "trailer video track %d" % index
+        width, height = track.get("width"), track.get("height")
+        if not width or not height:
+            report.add("SRD046", "warning", rel,
+                       "%s has no readable dimensions" % label,
+                       "Re-export as .mp4 (H.264 video, AAC audio) "
+                       "and check it plays.")
+            continue
+        if width > 1920 or height > 1080:
+            report.add("SRD047", "warning", rel,
+                       "%s is %dx%d, over Steam's 1920x1080 maximum"
+                       % (label, width, height),
+                       "Export at 1920x1080 or smaller.")
+        elif width < 1280 or height < 720:
+            report.add("SRD047", "warning", rel,
+                       "%s is %dx%d, below the recommended "
+                       "1280x720 minimum" % (label, width, height),
+                       "Export at 1920x1080 (or at least 1280x720).")
+        ratio = width / height
+        if abs(ratio - 16 / 9) > 0.02 and abs(ratio - 4 / 3) > 0.02:
+            report.add("SRD048", "warning", rel,
+                       "%s aspect ratio %.2f:1 is neither 16:9 "
+                       "(preferred) nor 4:3" % (label, ratio),
+                       "Export at 16:9, e.g. 1920x1080 or 1280x720.")
+        fps = track.get("fps")
+        if fps is not None and min(abs(fps - 30),
+                                   abs(fps - 60)) > 0.75:
+            report.add("SRD049", "warning", rel,
+                       "%s frame rate is about %.2f fps; Steam "
+                       "expects 30/29.97 or 60/59.94" % (label, fps),
+                       "Export at 30 or 60 fps.")
+        elif fps is None and info.fragmented:
+            report.add("SRD049", "warning", rel,
+                       "%s is fragmented MP4 and its frame rate "
+                       "could not be verified; Steam expects "
+                       "30/29.97 or 60/59.94" % label,
+                       "Export at 30 or 60 fps, ideally as a "
+                       "non-fragmented .mp4.")
+        codec = track.get("codec")
+        if codec and codec.lower() not in ("avc1", "avc3", "h264"):
+            report.add("SRD051", "warning", rel,
+                       "%s video codec is %s; Steam prefers H.264"
+                       % (label, codec),
+                       "Export video as H.264.")
     if info.duration:
-        kbps = size * 8 / info.duration / 1000
+        media_bytes = info.media_bytes
+        if media_bytes is None:
+            media_bytes = size
+        kbps = media_bytes * 8 / info.duration / 1000
         if kbps < 5000:
             report.add("SRD050", "warning", rel,
                        "trailer average bitrate is about %.0f Kbps; "
                        "Steam recommends 5,000 Kbps or more" % kbps,
                        "Re-export at a higher bitrate (H.264 around "
                        "20 Mbps works well).")
-    if info.video_codec and info.video_codec.lower() not in (
-            "avc1", "avc3", "h264"):
+    elif info.fragmented:
+        report.add("SRD050", "warning", rel,
+                   "trailer is fragmented MP4 and its duration and "
+                   "bitrate could not be verified; Steam "
+                   "recommends 5,000 Kbps or more",
+                   "Re-export as a non-fragmented .mp4 at a higher "
+                   "bitrate (H.264 around 20 Mbps works well).")
+    if not info.audio_tracks:
         report.add("SRD051", "warning", rel,
-                   "trailer video codec is %s; Steam prefers H.264"
-                   % info.video_codec,
-                   "Export video as H.264.")
-    if info.audio_codec and info.audio_codec not in ("mp4a", "AAC"):
-        report.add("SRD051", "warning", rel,
-                   "trailer audio codec is %s; Steam prefers AAC"
-                   % info.audio_codec,
-                   "Export audio as AAC.")
-    elif (info.audio_codec == "mp4a"
-          and info.audio_object_type is not None
-          and info.audio_object_type not in AAC_OBJECT_TYPES):
-        # MP3 and friends hide inside an mp4a sample entry; the esds
-        # object type is what distinguishes them from AAC. No esds
-        # box means no evidence either way, so stay silent.
-        name = {0x69: "MP3", 0x6B: "MP3"}.get(
-            info.audio_object_type,
-            "MPEG object type 0x%02x" % info.audio_object_type)
-        report.add("SRD051", "warning", rel,
-                   "trailer audio codec is %s inside an mp4a entry; "
-                   "Steam prefers AAC" % name,
-                   "Export audio as AAC.")
-    if info.sample_rate and info.sample_rate not in (44000, 44100,
-                                                     48000):
-        report.add("SRD052", "warning", rel,
-                   "trailer audio sample rate is %d Hz; Steam "
-                   "expects 44.1 or 48 kHz" % info.sample_rate,
-                   "Export audio at 44.1 or 48 kHz stereo.")
+                   "trailer has no audio track; Steam expects AAC "
+                   "audio",
+                   "Export with an AAC audio track at 44.1 or "
+                   "48 kHz stereo.")
+    for index, track in enumerate(info.audio_tracks, 1):
+        label = "trailer" if len(info.audio_tracks) == 1 else \
+            "trailer audio track %d" % index
+        codec = track.get("codec")
+        if codec and codec not in ("mp4a", "AAC"):
+            report.add("SRD051", "warning", rel,
+                       "%s audio codec is %s; Steam prefers AAC"
+                       % (label, codec),
+                       "Export audio as AAC.")
+        elif (codec == "mp4a"
+              and track.get("audio_object_type") is not None
+              and track["audio_object_type"] not in AAC_OBJECT_TYPES):
+            # MP3 and friends hide inside an mp4a sample entry; the
+            # esds object type is what distinguishes them from AAC.
+            # No esds box means no evidence either way, so stay
+            # silent.
+            name = {0x69: "MP3", 0x6B: "MP3"}.get(
+                track["audio_object_type"],
+                "MPEG object type 0x%02x" % track["audio_object_type"])
+            report.add("SRD051", "warning", rel,
+                       "%s audio codec is %s inside an mp4a entry; "
+                       "Steam prefers AAC" % (label, name),
+                       "Export audio as AAC.")
+        sample_rate = track.get("sample_rate")
+        if sample_rate and sample_rate not in (44000, 44100, 48000):
+            report.add("SRD052", "warning", rel,
+                       "%s audio sample rate is %d Hz; Steam "
+                       "expects 44.1 or 48 kHz"
+                       % (label, sample_rate),
+                       "Export audio at 44.1 or 48 kHz stereo.")
 
 
-def classify_asset(filename):
-    """Map an artwork filename to a Steam asset slot, or None."""
-    name = filename.lower().replace("-", "_").replace(" ", "_")
-    stem = os.path.splitext(name)[0]
-    if "screenshot" in stem or "screen_shot" in stem:
+def gif_duration(path, size):
+    """Total GIF animation length in seconds, or None if unparseable.
+
+    Walks the block stream summing Graphic Control Extension delays
+    (hundredths of a second). Every block size is validated against
+    the file length and the walk is capped, so corrupt or fuzzed
+    files cannot loop or read out of bounds.
+    """
+    if not _is_regular_file(path) or size < 14:
+        return None
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read(min(size, 64 * MIB))
+    except OSError:
+        return None
+    if len(data) < 14 or data[:6] not in (b"GIF87a", b"GIF89a"):
+        return None
+    packed = data[10]
+    pos = 13
+    if packed & 0x80:  # global colour table
+        pos += 3 * (2 ** ((packed & 0x07) + 1))
+    total_cs = 0
+    frames = 0
+
+    def skip_sub_blocks(pos):
+        while True:
+            if pos >= len(data):
+                return None
+            block_len = data[pos]
+            pos += 1
+            if block_len == 0:
+                return pos
+            pos += block_len
+            if pos > len(data):
+                return None
+
+    for _ in range(100000):
+        if pos >= len(data):
+            return None
+        marker = data[pos]
+        pos += 1
+        if marker == 0x3B:  # trailer
+            return total_cs / 100 if frames else None
+        if marker == 0x21:  # extension
+            if pos >= len(data):
+                return None
+            label = data[pos]
+            pos += 1
+            if label == 0xF9:  # graphic control: delay in centiseconds
+                if pos + 6 > len(data) or data[pos] != 4:
+                    return None
+                (delay,) = struct.unpack_from("<H", data, pos + 2)
+                total_cs += delay
+                pos += 6
+            else:
+                pos = skip_sub_blocks(pos)
+                if pos is None:
+                    return None
+        elif marker == 0x2C:  # image descriptor
+            if pos + 9 > len(data):
+                return None
+            local_packed = data[pos + 8]
+            pos += 9
+            if local_packed & 0x80:  # local colour table
+                pos += 3 * (2 ** ((local_packed & 0x07) + 1))
+            if pos >= len(data):
+                return None
+            pos += 1  # LZW minimum code size
+            pos = skip_sub_blocks(pos)
+            if pos is None:
+                return None
+            frames += 1
+        else:
+            return None
+    return None
+
+
+def webp_animation_duration(path, size):
+    """Animated WEBP length in seconds.
+
+    Returns False for a static WEBP (no duration to check), the
+    total frame delay in seconds for an animated one, or None when
+    the RIFF chunk structure is corrupt or inconsistent (animation
+    flag set without ANIM/ANMF chunks, or vice versa). Chunk sizes
+    are validated against the RIFF bounds and payloads are skipped
+    by seeking, so corrupt or fuzzed files cannot loop, read out
+    of bounds, or force a whole-file read.
+    """
+    if not _is_regular_file(path) or size < 12:
+        return None
+    try:
+        fh = open(path, "rb")
+    except OSError:
+        return None
+    with fh:
+        head = fh.read(12)
+        if len(head) < 12 or head[:4] != b"RIFF" \
+                or head[8:12] != b"WEBP":
+            return None
+        (riff_size,) = struct.unpack_from("<I", head, 4)
+        riff_end = 8 + riff_size
+        if riff_size < 4 or riff_end > size:
+            return None
+        animated = False
+        seen_vp8x = False
+        seen_anim = False
+        frames = 0
+        total_ms = 0
+        pos = 12
+        for index in range(200000):
+            if pos >= riff_end:
+                break
+            if pos + 8 > riff_end:
+                return None
+            fh.seek(pos)
+            header = fh.read(8)
+            if len(header) < 8:
+                return None
+            fourcc = header[:4]
+            (chunk_size,) = struct.unpack_from("<I", header, 4)
+            payload = pos + 8
+            payload_end = payload + chunk_size
+            if payload_end > riff_end:
+                return None
+            if fourcc == b"VP8X":
+                if index != 0 or seen_vp8x or chunk_size != 10:
+                    return None
+                seen_vp8x = True
+                fh.seek(payload)
+                flags = fh.read(1)
+                if len(flags) < 1:
+                    return None
+                animated = bool(flags[0] & 0x02)
+            elif fourcc == b"ANIM":
+                if seen_anim or chunk_size != 6:
+                    return None
+                seen_anim = True
+            elif fourcc == b"ANMF":
+                if chunk_size < 16:
+                    return None
+                fh.seek(payload + 12)
+                delay = fh.read(3)
+                if len(delay) < 3:
+                    return None
+                total_ms += int.from_bytes(delay, "little")
+                frames += 1
+            if payload_end == riff_end:
+                pos = riff_end
+                break
+            pos = payload_end + (chunk_size & 1)
+            if pos > riff_end:
+                return None
+        else:
+            return None
+    if animated:
+        if not seen_anim or not frames:
+            return None
+        return total_ms / 1000
+    if seen_anim or frames:
+        return None
+    return False
+
+
+def _check_description_asset(report, full, rel, ext, size):
+    """Check one store-description asset; return its GIF byte size
+    (0 for non-GIFs) for the screenshots-plus-GIFs total."""
+    if ext not in DESCRIPTION_IMAGE_EXTS | DESCRIPTION_VIDEO_EXTS:
+        report.add("SRD054", "warning", rel,
+                   "description asset format %s is not one Steam "
+                   "accepts (PNG, JPG, GIF, WEBP, MP4 or WEBM)"
+                   % (ext or "(no extension)"),
+                   "Re-export as PNG, JPG, GIF, WEBP, MP4 or WEBM.")
+        return 0
+    if ext in DESCRIPTION_IMAGE_EXTS and size >= 5 * MIB:
+        report.add("SRD057", "warning", rel,
+                   "description image is %.1f MiB; Steam asks for "
+                   "each image to stay under 5 MB" % (size / MIB),
+                   "Re-export with stronger compression.")
+    if ext == ".webm":
+        info = webm_info(full, size)
+        if info is None or not info.width:
+            report.add("SRD060", "warning", rel,
+                       "cannot parse description asset metadata "
+                       "(corrupt or unsupported WEBM/EBML structure)",
+                       "Re-export as WEBM or MP4 and check it plays.")
+            return 0
+        width = info.width
+        duration = info.duration
+    elif ext == ".mp4":
+        info = trailer_info(full, size)
+        if info is None or info.duration is None:
+            report.add("SRD060", "warning", rel,
+                       "cannot parse description asset metadata "
+                       "(corrupt or unsupported MP4 structure)",
+                       "Re-export as MP4 and check it plays.")
+            return 0
+        width = info.width
+        duration = info.duration
+    else:
+        info = image_info(full)
+        if info is None or not info.width:
+            report.add("SRD060", "warning", rel,
+                       "cannot parse description asset metadata "
+                       "(corrupt or unsupported image header)",
+                       "Re-export as PNG, JPG, GIF or WEBP and check "
+                       "the file opens in an image viewer.")
+            return size if ext == ".gif" else 0
+        width = info.width
+        duration = None
+        if ext == ".gif":
+            duration = gif_duration(full, size)
+            if duration is None:
+                report.add("SRD060", "warning", rel,
+                           "cannot parse description GIF animation "
+                           "(corrupt block structure)",
+                           "Re-export the GIF and check it plays.")
+        elif ext == ".webp":
+            result = webp_animation_duration(full, size)
+            if result is None:
+                report.add("SRD060", "warning", rel,
+                           "cannot parse description WEBP animation "
+                           "(corrupt or inconsistent RIFF chunks)",
+                           "Re-export the WEBP and check it plays.")
+            elif result is not False:
+                duration = result
+    if width:
+        if width < 1170:
+            report.add("SRD055", "warning", rel,
+                       "description asset is %dpx wide; Steam "
+                       "recommends 1170px for the description column"
+                       % width,
+                       "Export at 1170px wide or larger.")
+        elif width > 4096:
+            report.add("SRD056", "warning", rel,
+                       "description asset is %dpx wide, over "
+                       "Steam's 4096px maximum" % width,
+                       "Resize to 4096px wide or smaller.")
+    if duration is not None and duration > 12:
+        report.add("SRD058", "warning", rel,
+                   "description animation runs %.1f seconds; Steam "
+                   "allows at most 12 seconds" % duration,
+                   "Trim the animation to 12 seconds or less.")
+    return size if ext == ".gif" else 0
+
+
+def _asset_tokens(text):
+    """Split a name into lowercase word tokens (separators and
+    camelCase), dropping trailing digits and plural 's' so keyword
+    matching is by whole word: 'domain' must not match 'main'."""
+    spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", text)
+    tokens = []
+    for token in re.split(r"[^A-Za-z0-9]+", spaced.lower()):
+        token = token.rstrip("0123456789")
+        if len(token) > 3 and token.endswith("s"):
+            token = token[:-1]
+        if token:
+            tokens.append(token)
+    return tokens
+
+
+def _classify_tokens(tokens):
+    pairs = list(zip(tokens, tokens[1:]))
+    if "screenshot" in tokens or ("screen", "shot") in pairs:
         return "screenshot"
-    if "library_header" in stem or "libraryheader" in stem:
+    if "libraryheader" in tokens or ("library", "header") in pairs:
         return "library_header"
-    if "library_capsule" in stem or "librarycapsule" in stem:
+    if "librarycapsule" in tokens or ("library", "capsule") in pairs:
         return "library_capsule"
-    if "hero" in stem:
-        return "hero"
-    if "logo" in stem:
-        return "logo"
-    if "vertical" in stem:
-        return "vertical"
-    if "small" in stem:
-        return "small"
-    if "main" in stem:
-        return "main"
-    if "header" in stem:
-        return "header"
-    if "capsule" in stem:
-        return "library_capsule"
+    for keyword in ("hero", "logo", "vertical", "small", "main",
+                    "header", "capsule"):
+        if keyword in tokens:
+            return "library_capsule" if keyword == "capsule" else keyword
+    return None
+
+
+def classify_asset(filename, parent_parts=()):
+    """Map an artwork filename to a Steam asset slot, or None.
+    Folder names count too (screenshots/1.png, header/image.png);
+    the filename itself wins over its folders."""
+    stem = os.path.splitext(filename)[0]
+    slot = _classify_tokens(_asset_tokens(stem))
+    if slot is not None:
+        return slot
+    for part in reversed(list(parent_parts)):
+        slot = _classify_tokens(_asset_tokens(part))
+        if slot is not None:
+            return slot
     return None
 
 
@@ -1891,12 +3231,23 @@ def scan_assets(assets_dir, report):
     found = {slot: [] for slot in list(ASSET_SPECS) + ["logo", "screenshot"]}
     trailers = []
     screenshot_hashes = {}
+    screenshot_bytes = 0
+    description_gif_bytes = 0
+    description_found = False
 
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         kept_dirs = []
         for dirname in sorted(dirnames):
             full_dir = Path(dirpath) / dirname
             if os.path.islink(full_dir):
+                if classify_asset(dirname) is not None:
+                    report.add(
+                        "SRD031", "info",
+                        full_dir.relative_to(root).as_posix(),
+                        "symbolic link folder is not followed, so "
+                        "artwork inside it is not checked",
+                        "Copy the artwork into the assets folder "
+                        "instead of linking to it.")
                 continue
             try:
                 dir_mode = os.lstat(full_dir).st_mode
@@ -1919,6 +3270,16 @@ def scan_assets(assets_dir, report):
             full = Path(dirpath) / filename
             rel = full.relative_to(root).as_posix()
             if os.path.islink(full):
+                ext = os.path.splitext(filename.lower())[1]
+                if ext in IMAGE_EXTS or classify_asset(
+                        filename, Path(rel).parts[:-1]) is not None:
+                    report.add(
+                        "SRD031", "info", rel,
+                        "symbolic link is not followed, so this "
+                        "artwork is not checked and does not count "
+                        "toward the required assets",
+                        "Copy the artwork into the assets folder "
+                        "instead of linking to it.")
                 continue
             try:
                 file_stat = os.lstat(full)
@@ -1936,17 +3297,43 @@ def scan_assets(assets_dir, report):
             ext = os.path.splitext(filename.lower())[1]
             stem = os.path.splitext(
                 filename.lower().replace("-", "_").replace(" ", "_"))[0]
+            # Store-description assets are named after their slot
+            # (description_feature.png) or kept in a description/
+            # subfolder. They are optional: when none are present
+            # the checks below simply never run.
+            parent_parts = [
+                part.lower().replace("-", "_").replace(" ", "_")
+                for part in Path(rel).parts[:-1]]
+            if "description" in stem or "description" in parent_parts:
+                description_found = True
+                description_gif_bytes += _check_description_asset(
+                    report, full, rel, ext, file_stat.st_size)
+                continue
             # Images named after the trailer (trailer_thumbnail.jpg)
-            # are artwork, not trailer containers.
-            if ext in TRAILER_EXTS or ("trailer" in stem
-                                       and ext not in IMAGE_EXTS):
+            # and documents about it (trailer_notes.txt) are not
+            # trailer containers. The name must contain "trailer"
+            # as a whole word: notatrailer.txt does not count.
+            if ext in TRAILER_EXTS or (
+                    "trailer" in _asset_tokens(
+                        os.path.splitext(filename)[0])
+                    and ext not in IMAGE_EXTS
+                    and ext not in DOCUMENT_EXTS):
                 trailers.append(rel)
                 _check_trailer(report, full, rel, ext,
                                file_stat.st_size)
                 continue
             if ext not in IMAGE_EXTS:
+                if ext in (".tiff", ".tif", ".avif", ".heic", ".heif",
+                           ".svg", ".psd"):
+                    report.add(
+                        "SRD031", "info", rel,
+                        "artwork format %s is not checked and does "
+                        "not count toward the required assets; "
+                        "Steam artwork must be PNG or JPG"
+                        % (ext or "(no extension)"),
+                        "Re-export as PNG or JPG.")
                 continue
-            slot = classify_asset(filename)
+            slot = classify_asset(filename, parent_parts)
             size = file_stat.st_size
             if slot is None:
                 report.add("SRD031", "info", rel,
@@ -1956,8 +3343,40 @@ def scan_assets(assets_dir, report):
                            "library_header, hero, logo, screenshot) so "
                            "it can be checked.")
                 continue
+            if size > 5 * MIB:
+                report.add("SRD030", "warning", rel,
+                           "asset is %.1f MiB, over Steam's 5 MiB "
+                           "artwork limit" % (size / MIB),
+                           "Re-export with stronger compression.")
+            info = image_info(full)
+            if info is None or info.width <= 0 or info.height <= 0:
+                # A corrupt/truncated asset does not satisfy the
+                # required slot or the screenshot count.
+                report.add("SRD032", "warning", rel,
+                           "cannot read image (corrupt, truncated "
+                           "or unsupported format); it does not "
+                           "count toward the required assets",
+                           "Re-export as PNG or JPEG and check the file "
+                           "opens in an image viewer.")
+                continue
             found[slot].append(rel)
+            ext_format = {".png": "png", ".jpg": "jpeg",
+                          ".jpeg": "jpeg"}.get(ext)
+            if info.format not in ("png", "jpeg"):
+                if slot != "logo":  # logo already errors as SRD027
+                    report.add("SRD032", "warning", rel,
+                               "artwork format is %s; Steam capsules "
+                               "and screenshots must be PNG or JPG"
+                               % info.format,
+                               "Re-export as PNG or JPG.")
+            elif ext_format != info.format:
+                report.add("SRD032", "warning", rel,
+                           "file extension %s does not match its "
+                           "%s contents" % (ext, info.format),
+                           "Rename or re-export so the extension "
+                           "matches the actual format.")
             if slot == "screenshot":
+                screenshot_bytes += size
                 digest = _file_digest(full)
                 if digest is not None:
                     first = screenshot_hashes.get(digest)
@@ -1970,19 +3389,6 @@ def scan_assets(assets_dir, report):
                                    "gameplay screenshot.")
                     else:
                         screenshot_hashes[digest] = rel
-            if size > 5 * MIB:
-                report.add("SRD030", "warning", rel,
-                           "asset is %.1f MiB, over Steam's 5 MiB "
-                           "artwork limit" % (size / MIB),
-                           "Re-export with stronger compression.")
-            info = image_info(full)
-            if info is None:
-                report.add("SRD032", "warning", rel,
-                           "cannot read image header (corrupt or "
-                           "unsupported format)",
-                           "Re-export as PNG or JPEG and check the file "
-                           "opens in an image viewer.")
-                continue
             _check_asset_size(report, slot, rel, info)
 
     for slot, (want_w, want_h) in ASSET_SPECS.items():
@@ -2010,6 +3416,15 @@ def scan_assets(assets_dir, report):
                    "Add a trailer (.mp4, H.264/AAC, up to "
                    "1920x1080) to the artwork folder to have it "
                    "checked.")
+    if description_found:
+        combined = screenshot_bytes + description_gif_bytes
+        if combined >= 15 * MIB:
+            report.add("SRD059", "warning", "",
+                       "screenshots plus description GIFs total "
+                       "%.1f MiB; Steam recommends staying under "
+                       "15 MB" % (combined / MIB),
+                       "Compress screenshots and description GIFs "
+                       "so they total under 15 MB.")
 
 
 def _check_asset_size(report, slot, rel, info):
@@ -2081,34 +3496,125 @@ def check_ai_disclosure(path, required, report):
                    "Create the draft, or fix the --ai-disclosure path.")
         return
     try:
-        text = disclosure.read_text(encoding="utf-8", errors="ignore")
+        raw = disclosure.read_bytes()
     except OSError as exc:
         report.add("SRD033", "error", str(path),
                    "cannot read AI disclosure file: %s" % exc)
         return
-    if not text.strip():
+    text = _decode_disclosure(raw)
+    if not text.strip(" \t\r\n\ufeff"):
         report.add("SRD034", "error", str(path),
                    "AI disclosure file is empty",
                    "Describe pre-generated / live-generated AI content, "
                    "or state that none was used.")
         return
-    if re.search(r"(?i)\b(todo|tbd|placeholder|lorem ipsum)\b", text):
+    # HTML comments are draft notes, not survey answers.
+    body = re.sub(r"<!--.*?-->", " ", text, flags=re.S)
+    if re.search(r"(?i)\b(todos?|tbd|placeholder|lorem ipsum|x{3,})\b"
+                 r"|<insert[^>]*>|_{4,}|미정", body):
         report.add("SRD035", "error", str(path),
                    "AI disclosure still contains TODO/TBD placeholders",
                    "Finish the draft before submitting the Content "
                    "Survey; Valve compares it with the build.")
-    low = text.lower()
-    declared = (
-        "pre-generated" in low or "pre generated" in low
-        or "live-generated" in low or "live generated" in low
-        or re.search(r"(?i)\b(no|none|not used|no ai|without ai)\b", text)
-    )
-    if not declared:
+    _check_disclosure_declaration(body, path, report)
+
+
+def _decode_disclosure(raw):
+    """Decode a disclosure draft as UTF-8 or UTF-16 (BOM or heuristic)."""
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return raw.decode("utf-8-sig", errors="ignore")
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16", errors="ignore")
+    sample = raw[:4096]
+    pairs = len(sample) // 2
+    if pairs >= 8:
+        odd_zero = sum(1 for i in range(1, len(sample), 2)
+                       if sample[i] == 0)
+        even_zero = sum(1 for i in range(0, len(sample), 2)
+                        if sample[i] == 0)
+        if odd_zero > pairs * 0.3 and even_zero < pairs * 0.05:
+            return raw.decode("utf-16-le", errors="ignore")
+        if even_zero > pairs * 0.3 and odd_zero < pairs * 0.05:
+            return raw.decode("utf-16-be", errors="ignore")
+    return raw.decode("utf-8", errors="ignore")
+
+
+# Category mentions, English and Korean.  En/em dashes are normalized to
+# "-" before matching, so "Pre–generated" and "Pregenerated" both count.
+_DISCLOSURE_CATEGORIES = (
+    ("pre", re.compile(r"pre[-\s]?generated|사전\s*생성")),
+    ("live", re.compile(r"live[-\s]?generated|실시간\s*생성|런타임\s*생성")),
+)
+
+# A "none" answer only counts with AI context: a bare "no"/"none"/
+# "not used" anywhere in the draft is not a declaration.
+_DISCLOSURE_NONE = re.compile(
+    r"\bno\s+(?:generative\s+)?ai\b"
+    r"|\bno\s+ai[-\s]?generated\b"
+    r"|\bwithout\s+(?:generative\s+)?ai\b"
+    r"|\b(?:generative\s+)?ai\b[^.\n]{0,40}?\b(?:not used|was not used|"
+    r"were not used|is not used|not involved|never used)\b"
+    r"|\bai\b[^.:\n]{0,20}?[:\-]\s*(?:none|no)\b"
+    r"|생성형\s*ai[^.\n]{0,30}?(?:사용하지\s*않|사용\s*안|미사용|없)"
+    r"|ai를?\s*(?:사용하지\s*않|미사용)")
+
+_DISCLOSURE_GUARDRAILS = re.compile(
+    r"guardrail|filter|moderat|block|prevent|restrict|illegal|"
+    r"prohibit|review|검열|필터|차단|방지|불법|제한|검토")
+
+
+def _check_disclosure_declaration(body, path, report):
+    low = body.lower().replace("–", "-").replace("—", "-")
+    affirmed = set()
+    answered = set()  # category explicitly answered, even with "none"
+    for name, pattern in _DISCLOSURE_CATEGORIES:
+        for match in pattern.finditer(low):
+            before = low[max(0, match.start() - 16):match.start()]
+            after = low[match.end():match.end() + 24]
+            negated_before = re.search(
+                r"\b(?:not|no|never)\s+(?:\w+\s+)?$", before)
+            negated_after = re.match(
+                r"\s*[:\-]?\s*(?:none|no|not used|없음|미사용)\b", after)
+            if negated_after:
+                answered.add(name)
+            elif negated_before:
+                pass  # "not pre-generated" alone declares nothing
+            else:
+                affirmed.add(name)
+                answered.add(name)
+    none_declared = bool(_DISCLOSURE_NONE.search(low))
+    if not answered and not none_declared:
         report.add("SRD036", "warning", str(path),
                    "AI disclosure does not state pre-generated, "
                    "live-generated, or none",
                    "Steam's Content Survey asks which of these applies; "
                    "say so explicitly in the draft.")
+        return
+    if affirmed and none_declared:
+        report.add("SRD036", "warning", str(path),
+                   "AI disclosure contradicts itself: it declares "
+                   "AI-generated content and also that no AI was used",
+                   "Pick the category that applies and remove the "
+                   "conflicting statement.")
+    if affirmed:
+        # A bare category label is not a description Valve can compare
+        # with the build; require some descriptive words beyond labels.
+        words = [w for w in re.findall(r"[0-9a-z가-힣]+", low)
+                 if w not in ("pre", "live", "generated", "pregenerated",
+                              "livegenerated", "ai", "none", "no",
+                              "사전", "실시간", "런타임", "생성")]
+        if len(words) < 4:
+            report.add("SRD036", "warning", str(path),
+                       "AI disclosure declaration is too brief to "
+                       "describe the AI-generated content",
+                       "Say what was generated, with what, and how it "
+                       "was edited or checked.")
+    if "live" in affirmed and not _DISCLOSURE_GUARDRAILS.search(low):
+        report.add("SRD036", "warning", str(path),
+                   "AI disclosure declares live-generated content but "
+                   "describes no guardrails against illegal generation",
+                   "Steam's Content Survey requires the guardrails to "
+                   "be described for live-generated content.")
 
 
 # ---------------------------------------------------------------------------
@@ -2145,6 +3651,11 @@ class VDFNode:
     # True when a quoted value contained a backslash that was not part of
     # an escape (\\ or \"): install scripts must escape backslashes.
     unescaped_backslash: bool = False
+    # Platform conditional(s) attached to this pair/section, e.g.
+    # "[$WIN32]".  SteamCMD evaluates these against the build machine;
+    # the checker cannot, so conditional entries are never treated as
+    # unconditional facts.
+    conditional: str = ""
 
     @property
     def is_section(self):
@@ -2255,9 +3766,11 @@ def parse_vdf(text):
         pos[0] += 1
         return tok
 
-    def skip_conditionals():
+    def collect_conditionals():
+        found = []
         while peek() is not None and peek()[0] == "conditional":
-            advance()
+            found.append(advance()[1])
+        return found
 
     def parse_pairs(end_kind, depth):
         pairs = []
@@ -2276,7 +3789,7 @@ def parse_vdf(text):
             if tok[0] != "string":
                 raise VDFError("expected a key, found %r" % tok[1], tok[2])
             key_tok = advance()
-            skip_conditionals()
+            conditionals = collect_conditionals()
             nxt = peek()
             if nxt is None:
                 raise VDFError("key %r has no value or section"
@@ -2296,7 +3809,8 @@ def parse_vdf(text):
             else:
                 raise VDFError("expected a value or '{' after key %r"
                                % key_tok[1], nxt[2])
-            skip_conditionals()
+            conditionals.extend(collect_conditionals())
+            node.conditional = " ".join(conditionals)
             pairs.append(node)
 
     roots = parse_pairs(None, 0)
@@ -2334,9 +3848,11 @@ def _is_absolute_vdf_path(value):
     v = value.strip()
     return (
         v.startswith("/")
-        or v.startswith("\\\\")
-        or re.match(r"^[A-Za-z]:[\\/]", v) is not None
-        or re.match(r"^[A-Za-z]:$", v) is not None
+        # A single leading backslash is rooted on the current drive
+        # ("\evil"), and "C:evil" is drive-relative; both escape the
+        # content root / depot just like a fully absolute path.
+        or v.startswith("\\")
+        or re.match(r"^[A-Za-z]:", v) is not None
     )
 
 
@@ -2391,9 +3907,74 @@ def _check_unknown_keys(report, node, known, where, script_name):
                 "check the spelling against the Steamworks docs.")
 
 
-def _list_content_files(root):
-    """All non-directory entries under root: {rel_posix_lower: (rel, size)}.
+def _report_conditional(report, node, what, script_name):
+    """Info finding: a platform conditional cannot be evaluated here."""
+    report.add(
+        "SRD147", "info", script_name,
+        "%s at line %d is conditional on %s; whether it applies "
+        "depends on the build machine, so it is not treated as "
+        "unconditional" % (what, node.line, node.conditional),
+        "Check the conditional against every platform this depot "
+        "ships to; SteamCMD evaluates it at upload time.")
 
+
+def _check_duplicate_scalars(report, node, where, script_name,
+                             repeatable=()):
+    """Warn when a scalar key is declared more than once.
+
+    Only the first value is used by this checker (and, as far as the
+    docs say, by SteamPipe), so later values -- a second LocalPath
+    pointing at a missing file, a second Recursive -- would otherwise
+    be silently ignored.  Variants distinguished only by platform
+    conditionals are reported as conditional instead of duplicates.
+    """
+    groups = {}
+    for child in node.children:
+        if child.is_section or child.key.lower() in repeatable:
+            continue
+        groups.setdefault(child.key.lower(), []).append(child)
+    for _low, nodes in sorted(groups.items()):
+        if len(nodes) < 2:
+            continue
+        conditionals = [n.conditional for n in nodes]
+        if all(conditionals) and len(set(conditionals)) == len(nodes):
+            report.add(
+                "SRD147", "info", script_name,
+                "key %r in %s has %d conditional variants (%s); "
+                "which one applies depends on the build machine"
+                % (nodes[0].key, where, len(nodes),
+                   ", ".join(conditionals)),
+                "Verify each variant for the platforms this depot "
+                "ships to.")
+        else:
+            report.add(
+                "SRD137", "warning", script_name,
+                "key %r in %s is declared %d times (lines %s); "
+                "only the first value %r is used"
+                % (nodes[0].key, where, len(nodes),
+                   ", ".join(str(n.line) for n in nodes),
+                   nodes[0].value),
+                "Remove the duplicates; later values are ignored "
+                "and can hide a wrong path or setting.")
+
+
+def _path_key(rel):
+    """Collision key for depot/content paths.
+
+    Windows and macOS filesystems fold case, and macOS also folds
+    Unicode normalization, so paths that differ only in either still
+    collide in the depot.
+    """
+    return unicodedata.normalize("NFC", rel).casefold()
+
+
+def _list_content_files(root):
+    """All non-directory entries under root: {rel_posix: (rel, size)}.
+
+    Keys keep the exact relative path: two files differing only in
+    case (A.txt / a.txt) are distinct entries on a case-sensitive
+    filesystem and must both be counted (their collision is reported
+    separately), not silently merged by a lowercased key.
     Symbolic links are listed but never followed.
 
     Relative paths are derived by stripping the root prefix from the
@@ -2428,7 +4009,7 @@ def _list_content_files(root):
                 size = os.lstat(os.path.join(dirpath, filename)).st_size
             except OSError:
                 size = 0
-            files[rel.lower()] = (rel, size)
+            files[rel] = (rel, size)
     return files
 
 
@@ -2437,89 +4018,155 @@ def _pattern_segments(pattern):
             if seg not in ("", ".")]
 
 
+def _has_wildcard(segment):
+    # Character classes ([12], [!a]) are wildcards too: x[12].txt must
+    # match x1.txt exactly like x[12]*.txt does.
+    return ("*" in segment or "?" in segment
+            or re.search(r"\[[^\]]+\]", segment) is not None)
+
+
+def _segments_match(pattern_segments, rel_segments):
+    """Segment-wise match; a '**' segment spans zero or more segments.
+
+    Matching is case-insensitive and each pattern segment matches
+    exactly one path segment, so 'data/*.pdb' does not reach into
+    subfolders the way a plain fnmatch over the whole path would.
+    """
+    if not pattern_segments:
+        return not rel_segments
+    head, rest = pattern_segments[0], pattern_segments[1:]
+    if head == "**":
+        return any(_segments_match(rest, rel_segments[i:])
+                   for i in range(len(rel_segments) + 1))
+    if not rel_segments:
+        return False
+    return (fnmatch.fnmatchcase(rel_segments[0].casefold(),
+                                head.casefold())
+            and _segments_match(rest, rel_segments[1:]))
+
+
 def _match_mapping(pattern, recursive, content_files):
     """Match a LocalPath pattern against the content tree.
 
-    Returns {source_rel_lower: subpath} where subpath is the part of the
+    Returns {source_rel: subpath} where subpath is the part of the
     source path preserved under DepotPath.  With Recursive on, a pattern
     also matches deeper in the tree (a single-segment pattern matches the
     basename at any depth); with it off, only the depth the pattern
-    itself reaches is matched.
+    itself reaches is matched.  A '**' segment spans any depth either
+    way.  Matching is case-insensitive, so case-only duplicate files
+    both match (and then collide in the depot).
     """
     segments = _pattern_segments(pattern)
     if not segments:
         return {}
     wildcard_at = None
     for index, seg in enumerate(segments):
-        if "*" in seg or "?" in seg:
+        if _has_wildcard(seg):
             wildcard_at = index
             break
     matched = {}
 
     if wildcard_at is None:
-        exact = "/".join(segments).lower()
-        if exact in content_files:
-            matched[exact] = segments[-1]
+        exact_key = _path_key("/".join(segments))
+        for rel in content_files:
+            if _path_key(rel) == exact_key:
+                matched[rel] = rel.rsplit("/", 1)[-1]
+        if matched:
             return matched
-        prefix = exact + "/"
-        for rel_low, (rel, _size) in content_files.items():
-            if not rel_low.startswith(prefix):
+        for rel in content_files:
+            rel_segments = rel.split("/")
+            if len(rel_segments) <= len(segments):
                 continue
-            below = rel[len(prefix):]
+            if _path_key("/".join(rel_segments[:len(segments)])) \
+                    != exact_key:
+                continue
+            below = "/".join(rel_segments[len(segments):])
             if recursive or "/" not in below:
-                matched[rel_low] = below
+                matched[rel] = below
         return matched
 
     prefix_segments = segments[:wildcard_at]
     rest = segments[wildcard_at:]
-    prefix = "/".join(prefix_segments).lower()
-    for rel_low, (rel, _size) in content_files.items():
+    prefix_key = _path_key("/".join(prefix_segments))
+    for rel in content_files:
         rel_segments = rel.split("/")
-        if prefix:
-            if rel_low != prefix and not rel_low.startswith(prefix + "/"):
+        if prefix_segments:
+            if len(rel_segments) <= len(prefix_segments):
+                continue
+            if _path_key("/".join(rel_segments[:len(prefix_segments)])) \
+                    != prefix_key:
                 continue
             candidate = rel_segments[len(prefix_segments):]
         else:
             candidate = rel_segments
         if not candidate:
             continue
-        if not recursive:
-            if len(candidate) != len(rest):
-                continue
-            if all(fnmatch.fnmatchcase(seg.lower(), pat.lower())
-                   for seg, pat in zip(candidate, rest)):
-                matched[rel_low] = "/".join(candidate)
+        if "**" in rest:
+            if _segments_match(rest, candidate):
+                matched[rel] = "/".join(candidate)
+        elif not recursive:
+            if len(candidate) == len(rest) \
+                    and _segments_match(rest, candidate):
+                matched[rel] = "/".join(candidate)
         else:
             head_matches = (
                 len(candidate) >= len(rest)
-                and all(fnmatch.fnmatchcase(seg.lower(), pat.lower())
-                        for seg, pat in zip(candidate, rest))
+                and _segments_match(rest, candidate[:len(rest)])
             )
             basename_matches = (
                 len(rest) == 1
-                and fnmatch.fnmatchcase(candidate[-1].lower(),
-                                        rest[0].lower())
+                and fnmatch.fnmatchcase(candidate[-1].casefold(),
+                                        rest[0].casefold())
             )
             if head_matches or basename_matches:
-                matched[rel_low] = "/".join(candidate)
+                matched[rel] = "/".join(candidate)
     return matched
 
 
 def _exclusion_matches(pattern, rel):
-    pat = _normalise_vdf_path(pattern).lower()
-    rel_low = rel.lower()
-    name = rel_low.rsplit("/", 1)[-1]
-    return (fnmatch.fnmatchcase(rel_low, pat)
-            or fnmatch.fnmatchcase(name, pat))
+    """Whether a FileExclusion pattern removes rel from the depot.
+
+    A pattern without a slash matches the basename at any depth
+    ('*.pdb'); a pattern with slashes matches segment by segment
+    ('data/*.pdb' reaches only direct children, 'data/**/*.pdb' any
+    depth under data).  A plain folder pattern ('data/sub') removes
+    everything under that folder.
+    """
+    pat = _normalise_vdf_path(pattern).strip("/")
+    if not pat:
+        return False
+    rel_segments = rel.split("/")
+    pat_segments = _pattern_segments(pat)
+    if not any(_has_wildcard(seg) for seg in pat_segments):
+        if len(pat_segments) == 1:
+            return _path_key(rel_segments[-1]) == _path_key(pat)
+        return (_path_key("/".join(rel_segments[:len(pat_segments)]))
+                == _path_key(pat))
+    if len(pat_segments) == 1:
+        return fnmatch.fnmatchcase(rel_segments[-1].casefold(),
+                                   pat_segments[0].casefold())
+    return _segments_match(pat_segments, rel_segments)
 
 
 @dataclass
 class _DepotResult:
     content_root: object = None
-    mapped: dict = field(default_factory=dict)      # dest_low -> [(src, dest)]
-    sources: set = field(default_factory=set)        # final source rel_low
-    excluded: set = field(default_factory=set)       # excluded source rel_low
-    sizes: dict = field(default_factory=dict)        # source rel_low -> size
+    mapped: dict = field(default_factory=dict)      # dest key -> [(src, dest)]
+    sources: set = field(default_factory=set)        # final source rels
+    excluded: set = field(default_factory=set)       # excluded source rels
+    sizes: dict = field(default_factory=dict)        # source rel -> size
+
+    @property
+    def file_count(self):
+        """Distinct (source, destination) pairs that will upload.
+
+        Case-only duplicates (A.txt / a.txt) share a destination key
+        but are two files, so counting destination keys alone would
+        undercount them.
+        """
+        return len({(src, dest_key)
+                    for dest_key, copies in self.mapped.items()
+                    for src, _dest in copies})
 
 
 def _check_install_script(report, value, content_root, content_files,
@@ -2533,19 +4180,22 @@ def _check_install_script(report, value, content_root, content_files,
                    "The install script must live inside ContentRoot "
                    "and ship in the depot.")
         return
-    rel_low = rel.lower()
-    if rel_low not in content_files:
+    rel_key = _path_key(rel)
+    actual = [candidate for candidate in content_files
+              if _path_key(candidate) == rel_key]
+    if not actual:
         report.add("SRD131", "error", script_name,
                    "InstallScript %r does not exist in the content root"
                    % value,
                    "Create the file or fix the InstallScript path.")
         return
-    if rel_low in depot.excluded:
+    rel = actual[0]
+    if rel in depot.excluded:
         report.add("SRD131", "error", script_name,
                    "InstallScript %r is removed by a FileExclusion" % value,
                    "The install script must be included in the depot; "
                    "narrow the exclusion pattern.")
-    elif rel_low not in depot.sources:
+    elif rel not in depot.sources:
         report.add("SRD131", "error", script_name,
                    "InstallScript %r is not matched by any FileMapping"
                    % value,
@@ -2625,9 +4275,11 @@ def _depot_has_executable(result, content_root):
             if ext == ".exe":
                 # An MZ signature alone is not a launchable PE: the
                 # machine type must actually parse, with no parse
-                # error, before the depot counts as shipping a binary.
+                # error and no DLL characteristic flag, before the
+                # depot counts as shipping a binary.
                 info = parse_pe(path)
-                if info.machine is not None and info.error is None:
+                if info.machine is not None and info.error is None \
+                        and not info.is_dll:
                     return True
             elif ext == "" or low.endswith((".x86_64", ".x86")):
                 sniffed = sniff_executable(path)
@@ -2654,8 +4306,7 @@ def _check_depot_final_set(report, result, depot_id, script_name,
                    "Fine for a content-only depot; otherwise check "
                    "the FileMapping patterns and exclusions so the "
                    "game binary ships.")
-    sources = sorted({content_files[src_low][0]
-                      for src_low in result.sources})
+    sources = sorted(result.sources)
     for src_rel in sources:
         name = src_rel.rsplit("/", 1)[-1]
         low = name.lower()
@@ -2677,21 +4328,53 @@ def _check_depot_final_set(report, result, depot_id, script_name,
                        "them for crash reports elsewhere.")
         if ext in (".exe", ".dll"):
             info = parse_pe(Path(result.content_root) / src_rel)
-            if info.error:
+            if info.error or info.import_error:
                 report.add("SRD146", "warning", src_rel,
                            "mapped %s in depot %s cannot be parsed "
                            "as a PE file: %s"
-                           % (ext, depot_id, info.error),
+                           % (ext, depot_id,
+                              info.error or info.import_error),
                            "The binary may be corrupt or not a real "
                            "Windows executable; re-export it before "
                            "uploading.")
         if scan_content:
-            size = content_files[src_rel.lower()][1]
+            size = content_files[src_rel][1]
             entry = FileEntry(Path(result.content_root) / src_rel,
                               src_rel, name, size)
             _scan_secret_content(report, entry, code="SRD141",
                                  partial_code="SRD142",
                                  depot_id=depot_id)
+
+
+_WINDOWS_RESERVED_NAMES = (
+    {"con", "prn", "aux", "nul"}
+    | {"com%d" % n for n in range(1, 10)}
+    | {"lpt%d" % n for n in range(1, 10)})
+
+
+def _depot_dest_problems(dest):
+    """Why a destination path cannot ship as-is on Windows.
+
+    Depot paths land on players' Windows filesystems, so reserved
+    device names, forbidden characters and trailing dots/spaces in
+    any segment are reported even when the build machine allows them.
+    """
+    problems = []
+    for segment in dest.split("/"):
+        if not segment:
+            problems.append("empty path segment")
+            continue
+        stem = segment.split(".", 1)[0].casefold()
+        if stem in _WINDOWS_RESERVED_NAMES:
+            problems.append("reserved Windows name %r" % segment)
+        bad = sorted({ch for ch in segment
+                      if ch in '<>:"|?*' or ord(ch) < 32})
+        if bad:
+            problems.append("forbidden character(s) %s in %r"
+                            % ("".join(bad), segment))
+        if segment != segment.rstrip(" ."):
+            problems.append("trailing dot/space in %r" % segment)
+    return problems
 
 
 def _check_depot(report, depot_node, depot_id, script_name, script_dir,
@@ -2704,6 +4387,9 @@ def _check_depot(report, depot_node, depot_id, script_name, script_dir,
     result = _DepotResult()
     _check_unknown_keys(report, depot_node, DEPOT_BUILD_KEYS,
                         "DepotBuild", script_name)
+    _check_duplicate_scalars(
+        report, depot_node, "DepotBuild", script_name,
+        repeatable=("filemapping", "fileexclusion", "fileproperties"))
 
     # --- ContentRoot -------------------------------------------------
     own_root = depot_node.scalar("ContentRoot")
@@ -2735,8 +4421,39 @@ def _check_depot(report, depot_node, depot_id, script_name, script_dir,
     if cache_key not in content_cache:
         content_cache[cache_key] = _list_content_files(content_root)
     content_files = content_cache[cache_key]
-    result.sizes = {rel_low: size
-                    for rel_low, (_rel, size) in content_files.items()}
+    # Directory symlinks are not followed, so their contents would
+    # silently ship nothing; say so once per content root.
+    symlink_key = cache_key + "\0symlinked-dirs"
+    if symlink_key not in content_cache:
+        linked = []
+        for dirpath, dirnames, _filenames in os.walk(
+                content_root, followlinks=False):
+            for dirname in dirnames:
+                if os.path.islink(os.path.join(dirpath, dirname)):
+                    linked.append(os.path.relpath(
+                        os.path.join(dirpath, dirname), content_root))
+        content_cache[symlink_key] = linked
+        for rel in linked:
+            report.add("SRD130", "warning", rel.replace(os.sep, "/"),
+                       "directory symlink in the content root is "
+                       "not followed; its contents will not ship",
+                       "Copy the real folder into the content root "
+                       "or map the files from their real location.")
+    result.sizes = {rel: size
+                    for rel, (_rel, size) in content_files.items()}
+    # Case-only (or normalization-only) duplicate files collide on
+    # Windows/macOS even though this filesystem keeps both.
+    by_key = {}
+    for rel in content_files:
+        by_key.setdefault(_path_key(rel), []).append(rel)
+    for _key, rels in sorted(by_key.items()):
+        if len(rels) > 1:
+            report.add("SRD123", "warning", script_name,
+                       "content files %s differ only in case or "
+                       "Unicode normalization and collide on "
+                       "Windows/macOS" % ", ".join(sorted(rels)),
+                       "Rename one of them; only one can exist in "
+                       "the depot on a case-insensitive filesystem.")
 
     # --- FileMapping -------------------------------------------------
     mappings = depot_node.named("FileMapping")
@@ -2745,9 +4462,8 @@ def _check_depot(report, depot_node, depot_id, script_name, script_dir,
                    "depot %s has no FileMapping" % depot_id,
                    "Add at least one FileMapping so the depot "
                    "contains files.")
-    pre_exclusion = {}   # dest_low -> [(src_rel, dest)]
-    pre_sources = set()
-    recursive_off = []   # (pattern, would_match_source_lows)
+    pre_exclusion = {}   # dest key -> [(src_rel, dest)]
+    recursive_off = []   # (pattern, would_match_sources)
     for mapping in mappings:
         if not mapping.is_section:
             report.add("SRD117", "error", script_name,
@@ -2758,6 +4474,16 @@ def _check_depot(report, depot_node, depot_id, script_name, script_dir,
             continue
         _check_unknown_keys(report, mapping, FILE_MAPPING_KEYS,
                             "FileMapping", script_name)
+        _check_duplicate_scalars(report, mapping, "FileMapping",
+                                 script_name)
+        conditional = bool(mapping.conditional) or any(
+            child.conditional for child in mapping.children)
+        if conditional:
+            _report_conditional(
+                report,
+                mapping if mapping.conditional else next(
+                    c for c in mapping.children if c.conditional),
+                "FileMapping", script_name)
         local_path = mapping.scalar("LocalPath")
         depot_path = mapping.scalar("DepotPath")
         if local_path is None or depot_path is None:
@@ -2770,16 +4496,24 @@ def _check_depot(report, depot_node, depot_id, script_name, script_dir,
                        "Every FileMapping needs both LocalPath and "
                        "DepotPath.")
             continue
-        recursive_value = mapping.scalar("Recursive", "0")
-        if str(recursive_value).strip() not in ("0", "1"):
+        recursive_nodes = [n for n in mapping.named("Recursive")
+                           if not n.is_section]
+        recursive_values = [str(n.value).strip()
+                            for n in recursive_nodes] or ["0"]
+        bad_values = [v for v in recursive_values
+                      if v not in ("0", "1")]
+        if bad_values:
             report.add("SRD120", "error", script_name,
                        "Recursive value %r is not 0 or 1"
-                       % recursive_value,
+                       % bad_values[0],
                        "Use \"1\" to include subfolders or \"0\" for "
                        "only the depth LocalPath reaches.")
             recursive = False
         else:
-            recursive = str(recursive_value).strip() == "1"
+            # Conditional variants (1 on one platform, 0 on another)
+            # cannot be resolved here; assume the wider mapping so
+            # deeper files are not silently dropped from the check.
+            recursive = "1" in recursive_values
         if _is_absolute_vdf_path(local_path):
             report.add("SRD118", "error", script_name,
                        "LocalPath %r is an absolute path" % local_path,
@@ -2796,11 +4530,18 @@ def _check_depot(report, depot_node, depot_id, script_name, script_dir,
                        "\".\" for the root); it cannot be absolute or "
                        "contain '..'.")
             continue
+        depot_prefix = "/".join(depot_segments)
         matched = _match_mapping(local_path, recursive, content_files)
         if not matched:
-            report.add("SRD119", "error", script_name,
+            # A conditional mapping may legitimately match nothing on
+            # this platform, so it is a warning, not a build error.
+            report.add("SRD119",
+                       "warning" if conditional else "error",
+                       script_name,
                        "LocalPath %r matches no files in the content "
-                       "root" % local_path,
+                       "root%s" % (local_path,
+                                   " (conditional mapping)"
+                                   if conditional else ""),
                        "Check the pattern and ContentRoot; SteamPipe "
                        "fails the build when a mapping matches "
                        "nothing.")
@@ -2809,45 +4550,77 @@ def _check_depot(report, depot_node, depot_id, script_name, script_dir,
             extra = set(deeper) - set(matched)
             if extra:
                 recursive_off.append((local_path, extra))
-        depot_prefix = "/".join(depot_segments)
-        for src_low, subpath in sorted(matched.items()):
-            src_rel = content_files[src_low][0]
+        for src_rel, subpath in sorted(matched.items()):
+            # A backslash inside a source filename is a separator in
+            # the depot, so a\b.txt and a/b.txt collide there.
+            subpath = subpath.replace("\\", "/")
             dest = ("%s/%s" % (depot_prefix, subpath)
                     if depot_prefix else subpath)
-            pre_exclusion.setdefault(dest.lower(), []).append(
+            pre_exclusion.setdefault(_path_key(dest), []).append(
                 (src_rel, dest))
-            pre_sources.add(src_low)
 
     # --- FileExclusion -----------------------------------------------
+    # Only unconditional exclusions remove files from the checked
+    # set: a conditional exclusion ([$LINUX]) may not apply on the
+    # build machine, so files it alone would remove -- steam_appid.txt
+    # included -- are still checked as shipping.
     exclusions = []
     for node in depot_node.named("FileExclusion"):
         if node.is_section:
+            _check_unknown_keys(report, node, {"localpath"},
+                                "FileExclusion", script_name)
+            _check_duplicate_scalars(report, node, "FileExclusion",
+                                     script_name)
+            pattern_node = node.first("LocalPath")
             pattern = node.scalar("LocalPath")
-            if pattern is not None:
-                exclusions.append(pattern)
+            if pattern is None or not str(pattern).strip():
+                report.add("SRD124", "warning", script_name,
+                           "FileExclusion section at line %d has no "
+                           "LocalPath and excludes nothing"
+                           % node.line,
+                           "Give the section a LocalPath pattern, or "
+                           "write the exclusion as a plain "
+                           "\"FileExclusion\" \"pattern\" pair.")
+                continue
+            conditional = bool(node.conditional) or bool(
+                pattern_node is not None and pattern_node.conditional)
         else:
-            exclusions.append(node.value)
+            pattern = node.value
+            conditional = bool(node.conditional)
+            if not str(pattern).strip():
+                report.add("SRD124", "warning", script_name,
+                           "FileExclusion at line %d is empty and "
+                           "excludes nothing" % node.line,
+                           "Write the pattern to exclude, for "
+                           "example \"*.pdb\".")
+                continue
+        if conditional:
+            _report_conditional(report, node, "FileExclusion",
+                                script_name)
+            continue
+        exclusions.append(pattern)
     for pattern in exclusions:
         if not any(_exclusion_matches(pattern, rel)
-                   for rel, _size in content_files.values()):
+                   for rel in content_files):
             report.add("SRD124", "warning", script_name,
                        "FileExclusion %r matches nothing in the "
                        "content root" % pattern,
                        "Check for a typo; an exclusion that matches "
                        "nothing excludes nothing.")
+    # Excluded files count as handled even when no mapping reaches
+    # them, so they do not reappear as unmapped warnings.
+    for rel in content_files:
+        if any(_exclusion_matches(pattern, rel)
+               for pattern in exclusions):
+            result.excluded.add(rel)
 
-    for dest_low, copies in pre_exclusion.items():
-        kept = []
-        for src_rel, dest in copies:
-            if any(_exclusion_matches(pattern, src_rel)
-                   for pattern in exclusions):
-                result.excluded.add(src_rel.lower())
-            else:
-                kept.append((src_rel, dest))
+    for dest_key, copies in pre_exclusion.items():
+        kept = [(src_rel, dest) for src_rel, dest in copies
+                if src_rel not in result.excluded]
         if kept:
-            result.mapped[dest_low] = kept
+            result.mapped[dest_key] = kept
             for src_rel, _dest in kept:
-                result.sources.add(src_rel.lower())
+                result.sources.add(src_rel)
 
     # Recursive-off mappings that leave deeper files behind.
     for pattern, extra in recursive_off:
@@ -2869,7 +4642,8 @@ def _check_depot(report, depot_node, depot_id, script_name, script_dir,
                    "exclusions" % depot_id,
                    "SteamPipe will not upload an empty depot; check "
                    "LocalPath patterns and FileExclusion rules.")
-    for dest_low, copies in sorted(result.mapped.items()):
+    dest_keys = set(result.mapped)
+    for dest_key, copies in sorted(result.mapped.items()):
         sources = {src for src, _dest in copies}
         if len(sources) > 1:
             report.add("SRD123", "warning", script_name,
@@ -2879,6 +4653,25 @@ def _check_depot(report, depot_node, depot_id, script_name, script_dir,
                           ", ".join(sorted(sources))),
                        "Only one of them can win in the depot; "
                        "rename or remap the others.")
+        # A file and a folder cannot share a depot path.
+        segments = dest_key.split("/")
+        for index in range(1, len(segments)):
+            if "/".join(segments[:index]) in dest_keys:
+                report.add("SRD123", "warning", script_name,
+                           "depot path %r is both a file and a "
+                           "folder (for %r)"
+                           % ("/".join(segments[:index]),
+                              copies[0][1]),
+                           "Rename one side; a depot path cannot "
+                           "be a file and contain other files.")
+                break
+        for problem in _depot_dest_problems(copies[0][1]):
+            report.add("SRD123", "warning", script_name,
+                       "depot path %r has a %s"
+                       % (copies[0][1], problem),
+                       "Depot paths land on Windows filesystems; "
+                       "rename the file or folder to a portable "
+                       "name.")
         for src_rel, dest in copies:
             name = src_rel.rsplit("/", 1)[-1]
             if name.lower() == "steam_appid.txt":
@@ -2917,6 +4710,8 @@ def _check_depot(report, depot_node, depot_id, script_name, script_dir,
             continue
         _check_unknown_keys(report, props, FILE_PROPERTIES_KEYS,
                             "FileProperties", script_name)
+        _check_duplicate_scalars(report, props, "FileProperties",
+                                 script_name)
         attributes = props.scalar("Attributes")
         values = []
         if attributes is not None:
@@ -2932,14 +4727,14 @@ def _check_depot(report, depot_node, depot_id, script_name, script_dir,
                        "SteamPipe understands.")
         target = props.scalar("LocalPath")
         if target is not None:
-            target_norm = _normalise_vdf_path(target).lower()
+            target_norm = _normalise_vdf_path(target).casefold()
             hit = any(
-                fnmatch.fnmatchcase(src_low, target_norm)
+                fnmatch.fnmatchcase(src.casefold(), target_norm)
                 or fnmatch.fnmatchcase(
-                    src_low.rsplit("/", 1)[-1], target_norm)
-                for src_low in result.sources
-            ) or any(fnmatch.fnmatchcase(dest_low, target_norm)
-                     for dest_low in result.mapped)
+                    src.rsplit("/", 1)[-1].casefold(), target_norm)
+                for src in result.sources
+            ) or any(fnmatch.fnmatchcase(dest_key, target_norm)
+                     for dest_key in result.mapped)
             if not hit:
                 report.add("SRD136", "warning", script_name,
                            "FileProperties LocalPath %r is not in the "
@@ -2981,9 +4776,9 @@ def _report_unmapped(report, depot_results, content_cache):
     for root_key, bucket in by_root.items():
         content_files = content_cache.get(root_key, {})
         unmapped = sorted(
-            rel for rel_low, (rel, _size) in content_files.items()
-            if rel_low not in bucket["sources"]
-            and rel_low not in bucket["excluded"])
+            rel for rel in content_files
+            if rel not in bucket["sources"]
+            and rel not in bucket["excluded"])
         if unmapped:
             examples = ", ".join(unmapped[:5])
             report.add("SRD130", "warning", "",
@@ -3015,6 +4810,7 @@ def _check_app_script(report, script_path, count_files, content_cache,
         return
     _check_unknown_keys(report, root, APP_BUILD_KEYS, "AppBuild",
                         script_name)
+    _check_duplicate_scalars(report, root, "AppBuild", script_name)
 
     app_id = _positive_int(root.scalar("AppID"))
     if app_id is None:
@@ -3204,10 +5000,10 @@ def _check_app_script(report, script_path, count_files, content_cache,
     _report_unmapped(report, depot_results, content_cache)
     if count_files:
         for result in depot_results:
-            report.files += len(result.mapped)
+            report.files += result.file_count
             report.total_bytes += sum(
-                result.sizes.get(src_low, 0)
-                for src_low in result.sources)
+                result.sizes.get(src, 0)
+                for src in result.sources)
     report.add("SRD139", "info", script_name,
                "depot registration and package inclusion in "
                "Steamworks App Admin cannot be verified locally",
@@ -3245,9 +5041,9 @@ def _check_standalone_depot_script(report, script_path, count_files,
                           scan_content=scan_content)
     _report_unmapped(report, [result], content_cache)
     if count_files:
-        report.files += len(result.mapped)
-        report.total_bytes += sum(result.sizes.get(src_low, 0)
-                                  for src_low in result.sources)
+        report.files += result.file_count
+        report.total_bytes += sum(result.sizes.get(src, 0)
+                                  for src in result.sources)
     report.add("SRD139", "info", script_name,
                "depot registration and package inclusion in "
                "Steamworks App Admin cannot be verified locally",
@@ -3318,6 +5114,11 @@ def load_baseline(path):
         raise BaselineError("cannot read baseline %s: %s" % (path, exc))
     try:
         data = json.loads(text)
+    except RecursionError:
+        # Deeply nested JSON exhausts the decoder's recursion; that
+        # is malformed input (exit 2), not a checker crash.
+        raise BaselineError(
+            "baseline %s is not valid JSON: nested too deeply" % path)
     except ValueError as exc:
         raise BaselineError(
             "baseline %s is not valid JSON: %s" % (path, exc))
@@ -3386,12 +5187,14 @@ def write_baseline(path, report):
     target cannot be written.  The stale-baseline notice (SRD140) is
     never recorded, so it cannot perpetuate itself.
     """
-    target = Path(path)
-    overwrote = target.exists()
-    if overwrote and not _is_regular_file(path):
+    # Normalized validation: a dangling symlink still occupies
+    # the name and must not be followed to create its target,
+    # and a trailing separator must not bypass that check,
+    # matching --output and init-config.
+    target, overwrote, error = _validate_write_target(path)
+    if error is not None:
         raise BaselineError(
-            "cannot write baseline %s: exists and is not a regular "
-            "file" % path)
+            "cannot write baseline %s: %s" % (path, error))
     findings = [f for f in report.findings + report.suppressed_findings
                 if f.code != "SRD140"]
     findings.sort(key=lambda f: (f.code, f.path))
@@ -3402,9 +5205,12 @@ def write_baseline(path, report):
                      for f in findings],
     }
     try:
-        target.write_text(json.dumps(payload, indent=2,
-                                     ensure_ascii=False) + "\n",
-                          encoding="utf-8")
+        # ensure_ascii keeps the file valid UTF-8 even when a path
+        # contains surrogateescape characters (invalid UTF-8
+        # filename bytes); json.loads restores the exact strings,
+        # so baseline matching still works for those paths.
+        _atomic_write_text(target, json.dumps(
+            payload, indent=2, ensure_ascii=True) + "\n")
     except OSError as exc:
         raise BaselineError("cannot write baseline %s: %s" % (path, exc))
     return len(findings), overwrote
@@ -3419,7 +5225,7 @@ RULE_DESCRIPTIONS = {
     "SRD002": "No executable found in the build",
     "SRD003": "Expected executable is missing",
     "SRD004": "Steam API library is missing",
-    "SRD005": "Executable / Steam API architecture mismatch",
+    "SRD005": "Architecture mismatch (executable / DLL / Steam API)",
     "SRD006": "Missing non-system DLL dependency",
     "SRD007": "Missing delay-loaded DLL dependency",
     "SRD008": "PE file could not be parsed",
@@ -3468,6 +5274,13 @@ RULE_DESCRIPTIONS = {
     "SRD051": "Trailer codec is not H.264 video / AAC audio",
     "SRD052": "Trailer audio sample rate is not 44.1/48 kHz",
     "SRD053": "Duplicate screenshot",
+    "SRD054": "Description asset format is not accepted by Steam",
+    "SRD055": "Description asset is narrower than 1170px",
+    "SRD056": "Description asset exceeds 4096px wide",
+    "SRD057": "Description image is 5 MB or larger",
+    "SRD058": "Description animation exceeds 12 seconds",
+    "SRD059": "Screenshots plus description GIFs total 15 MB or more",
+    "SRD060": "Description asset metadata could not be parsed",
     "SRD100": "SteamPipe script could not be parsed",
     "SRD101": "SteamPipe script root key is wrong",
     "SRD102": "AppID is missing or invalid",
@@ -3515,6 +5328,8 @@ RULE_DESCRIPTIONS = {
     "SRD144": "Development residue is mapped into the depot",
     "SRD145": "Debug symbols are mapped into the depot",
     "SRD146": "Mapped Windows binary cannot be parsed as a PE file",
+    "SRD147": "Platform conditional in build script cannot be "
+              "evaluated locally",
 }
 
 def exit_code_for(report, fail_on):
@@ -3556,11 +5371,11 @@ def render_text(report, fail_on):
     if report.baseline_applied:
         result += " suppressed=%d" % len(report.suppressed_findings)
     lines.append(result + ")")
-    return "\n".join(lines)
+    return _clean_text("\n".join(lines))
 
 
 def _github_escape(text, property_value=False):
-    text = text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    text = _clean_text(text).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
     if property_value:
         text = text.replace(":", "%3A").replace(",", "%2C")
     return text
@@ -3588,56 +5403,91 @@ def render_github(report, fail_on):
     summary += ", %d files, %.1f MiB)" % (
         report.files, report.total_bytes / MIB)
     lines.append(summary)
-    return "\n".join(lines)
+    return _clean_text("\n".join(lines))
 
 
 def _sarif_uri(path):
     if not path:
         return "."
-    uri = path.replace("\\", "/")
-    out = []
-    for byte in uri.encode("utf-8"):
-        char = chr(byte)
-        if char.isalnum() or char in "/._~!$&'()*+,;=:@-":
-            out.append(char)
-        else:
-            out.append("%%%02X" % byte)
-    return "".join(out)
+    return quote(_clean_text(path).replace("\\", "/"),
+                 safe="/._~!$&'()*+,;=:@-")
 
 
 def render_sarif(report):
-    """SARIF 2.1.0 log; suppressed findings are counted, not reported."""
+    """SARIF 2.1.0 log.
+
+    Baseline-suppressed findings are included as results carrying a
+    SARIF ``suppressions`` entry (kind ``external``, status
+    ``accepted``) so consumers such as GitHub code scanning can tell
+    exactly what was suppressed; they do not affect the exit code,
+    which is computed from the active findings only.
+    """
     level = {"error": "error", "warning": "warning", "info": "note"}
+    all_findings = [(f, False) for f in report.findings]
+    all_findings += [(f, True) for f in report.suppressed_findings]
     rules = []
     rule_index = {}
-    for finding in report.findings:
+    for finding, _suppressed in all_findings:
         if finding.code in rule_index:
             continue
         rule_index[finding.code] = len(rules)
         rules.append({
             "id": finding.code,
             "shortDescription": {
-                "text": RULE_DESCRIPTIONS.get(finding.code,
-                                              finding.message),
+                "text": _clean_text(RULE_DESCRIPTIONS.get(
+                    finding.code, finding.message)),
             },
             "defaultConfiguration": {"level": level[finding.severity]},
         })
     results = []
-    for finding in report.findings:
-        message = finding.message
+    seen = {}
+    for finding, suppressed in all_findings:
+        message = _clean_text(finding.message)
         if finding.hint:
-            message = "%s (%s)" % (message, finding.hint)
-        results.append({
+            message = "%s (%s)" % (message,
+                                   _clean_text(finding.hint))
+        # Stable identity for code-scanning de-duplication.  Distinct
+        # findings can share a code and path, so later occurrences get
+        # a suffix to keep every fingerprint unique within the run.
+        key = (finding.code, finding.path)
+        occurrence = seen.get(key, 0)
+        seen[key] = occurrence + 1
+        fingerprint_source = "%s\0%s" % (_clean_text(key[0]),
+                                         _clean_text(key[1]))
+        if occurrence:
+            fingerprint_source += "\0%d" % occurrence
+        fingerprint = hashlib.sha256(
+            fingerprint_source.encode("utf-8")).hexdigest()
+        result = {
             "ruleId": finding.code,
             "ruleIndex": rule_index[finding.code],
             "level": level[finding.severity],
             "message": {"text": message},
+            "partialFingerprints": {
+                "steamReleaseDoctor/v1": fingerprint,
+            },
             "locations": [{
                 "physicalLocation": {
-                    "artifactLocation": {"uri": _sarif_uri(finding.path)},
+                    "artifactLocation": {
+                        "uri": _sarif_uri(finding.path),
+                        "uriBaseId": "SRCROOT",
+                    },
+                    "region": {"startLine": 1, "startColumn": 1},
                 },
             }],
-        })
+        }
+        if suppressed:
+            result["suppressions"] = [{
+                "kind": "external",
+                "status": "accepted",
+                "justification":
+                    "Suppressed by the steam-release-doctor baseline.",
+            }]
+        results.append(result)
+    try:
+        root_uri = Path(report.build_dir).resolve().as_uri() + "/"
+    except (OSError, ValueError):
+        root_uri = "./"
     payload = {
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
         "version": "2.1.0",
@@ -3649,6 +5499,9 @@ def render_sarif(report):
                     "rules": rules,
                 },
             },
+            "originalUriBaseIds": {
+                "SRCROOT": {"uri": root_uri},
+            },
             "results": results,
             "properties": {
                 "summary": report.summary(),
@@ -3656,10 +5509,11 @@ def render_sarif(report):
             },
         }],
     }
-    return json.dumps(payload, indent=2, ensure_ascii=False)
+    return _clean_text(json.dumps(payload, indent=2,
+                                  ensure_ascii=False))
 
 
-def _html_findings_table(findings):
+def _html_findings_table(findings, caption="Findings"):
     rows = []
     for finding in findings:
         rows.append(
@@ -3681,11 +5535,14 @@ def _html_findings_table(findings):
         rows.append('<tr><td colspan="5">No findings.</td></tr>')
     return (
         '<div class="table-wrap"><table>'
-        '<thead><tr><th class="col-severity">Severity</th>'
-        '<th class="col-code">Code</th><th class="col-path">Path</th>'
-        '<th class="col-message">Message</th>'
-        '<th class="col-hint">Hint</th></tr></thead>'
-        "<tbody>%s</tbody></table></div>" % "".join(rows))
+        "<caption>%s</caption>"
+        '<thead><tr><th scope="col" class="col-severity">Severity</th>'
+        '<th scope="col" class="col-code">Code</th>'
+        '<th scope="col" class="col-path">Path</th>'
+        '<th scope="col" class="col-message">Message</th>'
+        '<th scope="col" class="col-hint">Hint</th></tr></thead>'
+        "<tbody>%s</tbody></table></div>"
+        % (html.escape(caption), "".join(rows)))
 
 
 def render_html(report, fail_on):
@@ -3715,9 +5572,10 @@ def render_html(report, fail_on):
             "<details><summary>Suppressed findings (%d)</summary>%s"
             "</details>" % (
                 len(report.suppressed_findings),
-                _html_findings_table(report.suppressed_findings)))
+                _html_findings_table(report.suppressed_findings,
+                                     "Suppressed findings")))
     title = "%s %s report" % (TOOL, __version__)
-    return """<!DOCTYPE html>
+    return _clean_text("""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -3740,8 +5598,12 @@ dl.summary dd { margin: 0; font-size: 1.25rem; font-weight: 600; }
 table { border-collapse: collapse; width: 100%%; min-width: 60rem; }
 th, td { border: 1px solid #cccccc; padding: 0.4rem 0.6rem;
          text-align: left; vertical-align: top; }
-.col-severity, .col-code, .col-path {
+caption { caption-side: top; padding: 0.4rem 0; text-align: left;
+           font-weight: 600; }
+.col-severity, .col-code {
   white-space: nowrap; width: 1%%; }
+.col-path { max-width: 24rem; overflow-wrap: anywhere; }
+.col-path code { overflow-wrap: anywhere; }
 .col-message, .col-hint {
   min-width: 16rem; overflow-wrap: anywhere; }
 th { background: #f0f0f0; }
@@ -3782,7 +5644,7 @@ summary { cursor: pointer; font-weight: 600; }
         len(report.findings),
         _html_findings_table(report.findings),
         suppressed,
-    )
+    ))
 
 
 class OutputError(Exception):
@@ -3794,16 +5656,47 @@ def _validate_output_target(path):
 
     Checked before any other file is written (for example a
     baseline), so a bad --output target fails without side effects.
+    Returns the normalized path.
     """
-    if os.path.lexists(path) and not _is_regular_file(path):
+    normalized, _overwrote, error = _validate_write_target(path)
+    if error is not None:
         raise OutputError(
-            "cannot write report %s: exists and is not a regular "
-            "file" % path)
-    parent = Path(path).parent
-    if str(parent) and not parent.is_dir():
-        raise OutputError(
-            "cannot write report %s: parent directory does not "
-            "exist" % path)
+            "cannot write report %s: %s" % (path, error))
+    return normalized
+
+
+def _same_file(first, second):
+    """True when two paths name the same file.
+
+    Compares absolute paths first (covers a target that does not
+    exist yet), then inode identity via os.path.samefile, which
+    also catches hardlink aliases under different names.
+    """
+    first = os.path.normpath(str(first))
+    second = os.path.normpath(str(second))
+    if os.path.abspath(first) == os.path.abspath(second):
+        return True
+    try:
+        return os.path.samefile(first, second)
+    except OSError:
+        return False
+
+
+def _path_within(path, directory):
+    """True when path is the directory itself or inside it.
+
+    Both sides go through realpath, so a symlinked parent that
+    points into the inspected folder is caught as well, and a
+    not-yet-existing final component still resolves through its
+    existing parents.
+    """
+    target = os.path.normcase(os.path.realpath(
+        os.path.normpath(str(path))))
+    base = os.path.normcase(os.path.realpath(str(directory)))
+    try:
+        return os.path.commonpath([target, base]) == base
+    except ValueError:
+        return False
 
 
 def write_output(path, text):
@@ -3813,12 +5706,13 @@ def write_output(path, text):
     OutputError if the target is a directory, a FIFO or another
     non-regular file, or cannot be written.
     """
-    _validate_output_target(path)
-    overwrote = os.path.lexists(path)
+    normalized = _validate_output_target(path)
+    overwrote = os.path.lexists(normalized)
+    text = _clean_text(text)
     if not text.endswith("\n"):
         text += "\n"
     try:
-        Path(path).write_text(text, encoding="utf-8")
+        _atomic_write_text(normalized, text)
     except OSError as exc:
         raise OutputError("cannot write report %s: %s" % (path, exc))
     return overwrote
@@ -3840,23 +5734,32 @@ COMPLETION_SHELLS = ("bash", "zsh", "fish")
 COMPLETION_OPTIONS = {
     "check": (
         "--assets", "--ai-disclosure", "--require-ai-disclosure",
+        "--no-require-ai-disclosure",
         "--config", "--format", "--fail-on", "--max-file-mb",
         "--max-total-mb", "--expect-exe", "--require-steam-api",
-        "--ignore", "--duplicates", "--scripts", "--scan-content",
-        "--baseline", "--write-baseline", "--output", "--help",
+        "--no-require-steam-api",
+        "--ignore", "--duplicates", "--no-duplicates",
+        "--scripts", "--scan-content", "--no-scan-content",
+        "--baseline", "--write-baseline", "--output", "--help", "-h",
     ),
     "check-scripts": (
         "--config", "--format", "--fail-on", "--scan-content",
-        "--baseline", "--write-baseline", "--output", "--help",
+        "--no-scan-content",
+        "--baseline", "--write-baseline", "--output", "--help", "-h",
     ),
-    "init-config": ("--help",),
-    "completion": ("--help",),
+    "init-config": ("--help", "-h"),
+    "completion": ("--help", "-h"),
 }
 # Options that take a value (everything else above is a plain flag).
 COMPLETION_VALUE_OPTIONS = frozenset((
     "--assets", "--ai-disclosure", "--config", "--format", "--fail-on",
     "--max-file-mb", "--max-total-mb", "--expect-exe", "--ignore",
     "--scripts", "--baseline", "--write-baseline", "--output",
+))
+# Value options whose value is a filesystem path (fish file completion).
+COMPLETION_PATH_OPTIONS = frozenset((
+    "--assets", "--ai-disclosure", "--config", "--scripts",
+    "--baseline", "--write-baseline", "--output",
 ))
 
 
@@ -3874,10 +5777,6 @@ def render_completion(shell):
             "    prev=\"${COMP_WORDS[COMP_CWORD-1]}\"",
             "    cmd=\"${COMP_WORDS[1]}\"",
             "    case \"$prev\" in",
-            "        completion)",
-            "            COMPREPLY=( $(compgen -W \"%s\" -- \"$cur\") )"
-            % shells,
-            "            return 0 ;;",
             "        --format)",
             "            COMPREPLY=( $(compgen -W "
             "\"text json github sarif html\" -- \"$cur\") )",
@@ -3888,23 +5787,36 @@ def render_completion(shell):
             "            return 0 ;;",
             "    esac",
             "    if [ \"$COMP_CWORD\" -eq 1 ]; then",
-            "        COMPREPLY=( $(compgen -W \"%s --help --version\" "
+            "        COMPREPLY=( $(compgen -W \"%s --help -h --version\" "
             "-- \"$cur\") )" % commands,
             "        return 0",
             "    fi",
+            "    if [ \"$cmd\" = \"completion\" ]; then",
+            "        if [ \"$COMP_CWORD\" -eq 2 ]; then",
+            "            COMPREPLY=( $(compgen -W \"%s --help -h\" "
+            "-- \"$cur\") )" % shells,
+            "        fi",
+            "        return 0",
+            "    fi",
+            "    case \"$cur\" in",
+            "        -*) ;;",
+            "        *) return 0 ;;",
+            "    esac",
             "    case \"$cmd\" in",
         ]
         for command in COMPLETION_COMMANDS:
+            if command == "completion":
+                continue
             lines.append(
                 "        %s) opts=\"%s\" ;;"
                 % (command, " ".join(COMPLETION_OPTIONS[command])))
         lines += [
-            "        *) opts=\"--help --version\" ;;",
+            "        *) opts=\"--help -h --version\" ;;",
             "    esac",
             "    COMPREPLY=( $(compgen -W \"$opts\" -- \"$cur\") )",
             "    return 0",
             "}",
-            "complete -F _steam_release_doctor %s" % TOOL,
+            "complete -o default -F _steam_release_doctor %s" % TOOL,
         ]
         return "\n".join(lines) + "\n"
     if shell == "zsh":
@@ -3918,12 +5830,24 @@ def render_completion(shell):
             "    formats=(text json github sarif html)",
             "    fail_on=(error warning never)",
             "    if (( CURRENT == 2 )); then",
-            "        compadd -- $commands --help --version",
+            "        compadd -- $commands --help -h --version",
+            "        return",
+            "    fi",
+            "    case \"${words[CURRENT-1]}\" in",
+            "        --format) compadd -- $formats; return ;;",
+            "        --fail-on) compadd -- $fail_on; return ;;",
+            "    esac",
+            "    if [[ \"${words[2]}\" == \"completion\" ]]; then",
+            "        if (( CURRENT == 3 )); then",
+            "            compadd -- $shells --help -h",
+            "        fi",
+            "        return",
+            "    fi",
+            "    if [[ \"${words[CURRENT]}\" != -* ]]; then",
+            "        _files",
             "        return",
             "    fi",
             "    case \"${words[2]}\" in",
-            "        completion)",
-            "            compadd -- $shells --help ;;",
         ]
         for command in COMPLETION_COMMANDS:
             if command == "completion":
@@ -3932,7 +5856,7 @@ def render_completion(shell):
                 "        %s) compadd -- %s ;;"
                 % (command, " ".join(COMPLETION_OPTIONS[command])))
         lines += [
-            "        *) compadd -- --help --version ;;",
+            "        *) compadd -- --help -h --version ;;",
             "    esac",
             "}",
             "_steam_release_doctor \"$@\"",
@@ -3945,17 +5869,27 @@ def render_completion(shell):
             "complete -c %s -n '__fish_use_subcommand' -a '%s'"
             % (TOOL, commands),
             "complete -c %s -n '__fish_use_subcommand' -l help" % TOOL,
+            "complete -c %s -n '__fish_use_subcommand' -s h" % TOOL,
             "complete -c %s -n '__fish_use_subcommand' -l version" % TOOL,
-            "complete -c %s -n '__fish_seen_subcommand_from completion' "
-            "-a '%s'" % (TOOL, shells),
+            "complete -c %s -n '__fish_seen_subcommand_from completion; "
+            "and not __fish_seen_subcommand_from %s' -a '%s'"
+            % (TOOL, shells, shells),
+            "complete -c %s -n '__fish_seen_subcommand_from "
+            "check check-scripts init-config' -F" % TOOL,
         ]
         for command in COMPLETION_COMMANDS:
             for option in COMPLETION_OPTIONS[command]:
+                if option.startswith("--"):
+                    flag = "-l %s" % option[2:]
+                else:
+                    flag = "-s %s" % option[1:]
                 line = (
                     "complete -c %s -n '__fish_seen_subcommand_from %s' "
-                    "-l %s" % (TOOL, command, option[2:]))
+                    "%s" % (TOOL, command, flag))
                 if option in COMPLETION_VALUE_OPTIONS:
                     line += " -r"
+                    if option in COMPLETION_PATH_OPTIONS:
+                        line += " -F"
                     if option == "--format":
                         line += " -a 'text json github sarif html'"
                     elif option == "--fail-on":
@@ -3996,7 +5930,7 @@ def build_parser():
     check.add_argument("--ai-disclosure", metavar="FILE",
                        help="draft answers for the Content Survey "
                             "generative-AI section")
-    check.add_argument("--require-ai-disclosure", action="store_true",
+    check.add_argument("--require-ai-disclosure", action=argparse.BooleanOptionalAction,
                        default=None,
                        help="fail if --ai-disclosure is not given")
     check.add_argument("--config", metavar="FILE",
@@ -4015,20 +5949,20 @@ def build_parser():
     check.add_argument("--expect-exe", action="append", default=None,
                        metavar="NAME",
                        help="executable that must exist (repeatable)")
-    check.add_argument("--require-steam-api", action="store_true",
+    check.add_argument("--require-steam-api", action=argparse.BooleanOptionalAction,
                        default=None,
                        help="fail if no Steam API library is shipped")
     check.add_argument("--ignore", action="append", default=None,
                        metavar="GLOB",
                        help="ignore paths matching this glob (repeatable)")
-    check.add_argument("--duplicates", action="store_true",
+    check.add_argument("--duplicates", action=argparse.BooleanOptionalAction,
                        default=None,
                        help="hash files >= 1 MiB and report duplicates")
     check.add_argument("--scripts", metavar="PATH",
                        help="SteamPipe build script file, or folder "
                             "of app_build*.vdf scripts, to check "
                             "together with the build")
-    check.add_argument("--scan-content", action="store_true",
+    check.add_argument("--scan-content", action=argparse.BooleanOptionalAction,
                        default=None,
                        help="with --scripts, also scan the contents "
                             "of files mapped into each depot for "
@@ -4051,7 +5985,7 @@ def build_parser():
                          default="text")
     scripts.add_argument("--fail-on", choices=("error", "warning", "never"),
                          default=None)
-    scripts.add_argument("--scan-content", action="store_true",
+    scripts.add_argument("--scan-content", action=argparse.BooleanOptionalAction,
                          default=None,
                          help="also scan the contents of files mapped "
                               "into each depot for secret patterns "
@@ -4082,8 +6016,9 @@ def _merge_config(args):
         if value is not None:
             cfg[key] = value
     for key in CONFIG_BOOL_KEYS:
-        if getattr(args, key, None):
-            cfg[key] = True
+        value = getattr(args, key, None)
+        if value is not None:
+            cfg[key] = value
     for key in ("max_file_mb", "max_total_mb"):
         if not math.isfinite(cfg[key]) or cfg[key] < 0:
             raise ConfigError(
@@ -4134,24 +6069,93 @@ def cmd_check(args):
     if script_paths is not None:
         scan_scripts(script_paths, report, count_files=False,
                      scan_content=cfg["scan_content"])
+    protected_dirs = [(args.build_dir, "build directory")]
+    if cfg["assets"] is not None:
+        protected_dirs.append((cfg["assets"], "assets directory"))
+    if cfg["scripts"] is not None and Path(cfg["scripts"]).is_dir():
+        protected_dirs.append((cfg["scripts"], "scripts directory"))
+    protected_files = []
+    if args.config is not None:
+        protected_files.append((args.config, "--config file"))
+    if cfg["ai_disclosure"] is not None:
+        protected_files.append(
+            (cfg["ai_disclosure"], "--ai-disclosure file"))
+    for script_path in script_paths or ():
+        protected_files.append((str(script_path), "script file"))
     return _emit_report(report, args.format, cfg["fail_on"],
                         baseline_entries, args.write_baseline,
-                        args.output)
+                        args.output, baseline_path=args.baseline,
+                        protected_dirs=protected_dirs,
+                        protected_files=protected_files)
+
+
+def _protected_write_error(path, flag, protected_dirs,
+                           protected_files):
+    """Reject writing into an inspected folder or over an input.
+
+    A report inside the build would ship with the game (or turn
+    into a steam_appid.txt error on the next run), and writing
+    over the config, AI disclosure or a script destroys an input
+    the check just read.
+    """
+    for directory, label in protected_dirs:
+        if _path_within(path, directory):
+            return ("%s must not be inside the %s: %s"
+                    % (flag, label, path))
+    for other, label in protected_files:
+        if _same_file(path, other):
+            return ("%s must not overwrite the %s: %s"
+                    % (flag, label, path))
+    return None
 
 
 def _emit_report(report, output_format, fail_on, baseline_entries=None,
-                 write_baseline_path=None, output_path=None):
+                 write_baseline_path=None, output_path=None,
+                 baseline_path=None, protected_dirs=(),
+                 protected_files=()):
     if output_path is not None:
         try:
             _validate_output_target(output_path)
         except OutputError as exc:
-            print("error: %s" % exc, file=sys.stderr)
+            print(_clean_text("error: %s" % exc),
+                  file=sys.stderr)
             return 2
-        if write_baseline_path is not None and (
-                os.path.abspath(output_path)
-                == os.path.abspath(write_baseline_path)):
-            print("error: --output and --write-baseline must not "
-                  "name the same file: %s" % output_path,
+        # The report must not overwrite the baseline being written
+        # or the baseline input just read.  _same_file also catches
+        # hardlink aliases, not only identical path strings.
+        # (--baseline + --write-baseline naming one file stays
+        # allowed: that is baseline regeneration.)
+        for other, flag in ((write_baseline_path, "--write-baseline"),
+                            (baseline_path, "--baseline")):
+            if other is not None and _same_file(output_path, other):
+                print(_clean_text(
+                    "error: --output and %s must not "
+                    "name the same file: %s" % (flag, output_path)),
+                    file=sys.stderr)
+                return 2
+        error = _protected_write_error(
+            output_path, "--output", protected_dirs,
+            protected_files)
+        if error is not None:
+            print(_clean_text("error: %s" % error),
+                  file=sys.stderr)
+            return 2
+    if write_baseline_path is not None:
+        # Validate before anything is written, so a bad or
+        # protected baseline target also fails without side
+        # effects (the report is not written either).
+        _normalized, _overwrote, error = _validate_write_target(
+            write_baseline_path)
+        if error is not None:
+            print(_clean_text(
+                "error: cannot write baseline %s: %s"
+                % (write_baseline_path, error)), file=sys.stderr)
+            return 2
+        error = _protected_write_error(
+            write_baseline_path, "--write-baseline",
+            protected_dirs, protected_files)
+        if error is not None:
+            print(_clean_text("error: %s" % error),
                   file=sys.stderr)
             return 2
     if baseline_entries is not None:
@@ -4160,11 +6164,13 @@ def _emit_report(report, output_format, fail_on, baseline_entries=None,
         try:
             count, overwrote = write_baseline(write_baseline_path, report)
         except BaselineError as exc:
-            print("error: %s" % exc, file=sys.stderr)
+            print(_clean_text("error: %s" % exc),
+                  file=sys.stderr)
             return 2
-        print("note: %s baseline %s (%d findings)"
-              % ("overwrote existing" if overwrote else "wrote",
-                 write_baseline_path, count), file=sys.stderr)
+        print(_clean_text(
+            "note: %s baseline %s (%d findings)"
+            % ("overwrote existing" if overwrote else "wrote",
+               write_baseline_path, count)), file=sys.stderr)
     # Stable ordering: severity, then code, then path.
     order = {name: i for i, name in enumerate(SEVERITIES)}
     report.findings.sort(key=lambda f: (order[f.severity], f.code, f.path))
@@ -4181,15 +6187,18 @@ def _emit_report(report, output_format, fail_on, baseline_entries=None,
         rendered = render_html(report, fail_on)
     else:
         rendered = render_text(report, fail_on)
+    rendered = _clean_text(rendered)
     if output_path is not None:
         try:
             overwrote = write_output(output_path, rendered)
         except OutputError as exc:
-            print("error: %s" % exc, file=sys.stderr)
+            print(_clean_text("error: %s" % exc),
+                  file=sys.stderr)
             return 2
-        print("note: %s report %s"
-              % ("overwrote existing" if overwrote else "wrote",
-                 output_path), file=sys.stderr)
+        print(_clean_text(
+            "note: %s report %s"
+            % ("overwrote existing" if overwrote else "wrote",
+               output_path)), file=sys.stderr)
     else:
         print(rendered)
     return exit_code_for(report, fail_on)
@@ -4215,20 +6224,35 @@ def cmd_check_scripts(args):
     report = Report(build_dir=args.path, label="Scripts")
     scan_scripts(script_paths, report, count_files=True,
                  scan_content=cfg["scan_content"])
+    protected_dirs = []
+    if Path(args.path).is_dir():
+        protected_dirs.append((args.path, "scripts directory"))
+    protected_files = [(str(script_path), "script file")
+                       for script_path in script_paths]
+    if args.config is not None:
+        protected_files.append((args.config, "--config file"))
     return _emit_report(report, args.format, cfg["fail_on"],
                         baseline_entries, args.write_baseline,
-                        args.output)
+                        args.output, baseline_path=args.baseline,
+                        protected_dirs=protected_dirs,
+                        protected_files=protected_files)
 
 
 def cmd_init_config(args):
-    path = Path(args.path)
-    if path.exists():
+    # lexists (not exists): a dangling symlink still occupies the
+    # name and must not be followed to create its target.  The
+    # exclusive "x" open closes the check/write race the same way.
+    if os.path.lexists(args.path):
         print("error: %s already exists; not overwriting" % args.path,
               file=sys.stderr)
         return 2
     try:
-        path.write_text(json.dumps(CONFIG_TEMPLATE, indent=2) + "\n",
-                        encoding="utf-8")
+        with open(args.path, "x", encoding="utf-8") as fh:
+            fh.write(json.dumps(CONFIG_TEMPLATE, indent=2) + "\n")
+    except FileExistsError:
+        print("error: %s already exists; not overwriting" % args.path,
+              file=sys.stderr)
+        return 2
     except OSError as exc:
         print("error: cannot write %s: %s" % (args.path, exc),
               file=sys.stderr)
@@ -4242,9 +6266,60 @@ def cmd_completion(args):
     return 0
 
 
+# CLI path arguments that must not be empty.  Path("") is ".", so
+# without this an empty --assets would silently scan the cwd and
+# an empty --config would be ignored instead of reported.
+CLI_PATH_ARGS = {
+    "check": (
+        ("build_dir", "build directory"),
+        ("assets", "--assets"),
+        ("ai_disclosure", "--ai-disclosure"),
+        ("config", "--config"),
+        ("scripts", "--scripts"),
+        ("baseline", "--baseline"),
+        ("write_baseline", "--write-baseline"),
+        ("output", "--output"),
+    ),
+    "check-scripts": (
+        ("path", "scripts path"),
+        ("config", "--config"),
+        ("baseline", "--baseline"),
+        ("write_baseline", "--write-baseline"),
+        ("output", "--output"),
+    ),
+    "init-config": (
+        ("path", "config path"),
+    ),
+}
+
+
+def _empty_cli_path(args):
+    """Return the label of the first empty CLI path argument."""
+    for attr, label in CLI_PATH_ARGS.get(args.command, ()):
+        value = getattr(args, attr, None)
+        if value is not None and not str(value).strip():
+            return label
+    return None
+
+
 def main(argv=None):
+    # Reports and diagnostics are UTF-8.  errors="replace" is a
+    # safety net for surrogateescape filename characters reaching
+    # an error message; renderers already replace them explicitly.
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
     parser = build_parser()
     args = parser.parse_args(argv)
+    empty_path = _empty_cli_path(args)
+    if empty_path is not None:
+        print("error: %s path must not be empty" % empty_path,
+              file=sys.stderr)
+        return 2
     if args.command == "check":
         return cmd_check(args)
     if args.command == "check-scripts":

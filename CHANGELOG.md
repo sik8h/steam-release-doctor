@@ -5,6 +5,32 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2026-12-19
+
+### Added
+
+- Added store description asset checks (new check codes SRD054-SRD060;
+  build-folder codes are now SRD001-SRD060 and SteamPipe codes
+  SRD100-SRD146, 107 check codes in total). Description assets (file
+  names containing `description`, or files under a `description/`
+  subfolder of the `--assets` folder) are checked against Valve's
+  official description-asset rules, all as warnings: unsupported format
+  (supported formats are PNG, JPG, GIF, WEBP, MP4, and WEBM), image
+  width below the recommended 1170 px or above 4096 px, an individual
+  image of 5 MB or more, an animation longer than 12 seconds,
+  screenshots plus description GIFs totaling 15 MB or more, and
+  unparseable files.
+
+### Changed
+
+- Improved the HTML report: long paths now wrap inside the findings
+  table instead of widening it, and the table includes column scopes
+  and a caption for screen readers.
+- Improved shell completion for bash, zsh, and fish: `--format` and
+  `--fail-on` values are completed in all three shells, `-h` is
+  included, file paths complete where a path is expected, and shell
+  names are only offered in the `completion` argument position.
+
 ## [1.2.1] - 2026-12-19
 
 ### Fixed

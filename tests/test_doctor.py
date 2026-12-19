@@ -6,6 +6,7 @@ import io
 import json
 import os
 import re
+import stat
 import struct
 import sys
 import tempfile
@@ -23,7 +24,8 @@ import steam_release_doctor as srd
 # Fixture builders
 # ---------------------------------------------------------------------------
 
-def make_pe(machine=0x8664, imports=(), delay_imports=()):
+def make_pe(machine=0x8664, imports=(), delay_imports=(),
+            characteristics=0):
     """Build a minimal PE32+ binary with an import / delay-import table."""
     section_rva = 0x1000
     section_raw = 512
@@ -60,7 +62,8 @@ def make_pe(machine=0x8664, imports=(), delay_imports=()):
     struct.pack_into("<I", dos, 0x3C, 64)
 
     opt_size = 240
-    coff = struct.pack("<HHIIIHH", machine, 1, 0, 0, 0, opt_size, 0)
+    coff = struct.pack("<HHIIIHH", machine, 1, 0, 0, 0, opt_size,
+                       characteristics)
     opt = bytearray(opt_size)
     struct.pack_into("<H", opt, 0, 0x20B)          # PE32+ magic
     struct.pack_into("<Q", opt, 24, 0x140000000)   # image base
@@ -104,6 +107,7 @@ def make_png(width, height, color_type=2, trns=False):
     out = b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr)
     if trns:
         out += _png_chunk(b"tRNS", b"\x00\x00")
+    out += _png_chunk(b"IDAT", zlib.compress(b"\x00" * 8))
     out += _png_chunk(b"IEND", b"")
     return out
 
@@ -137,6 +141,43 @@ def make_webp_vp8(width, height):
     return b"RIFF" + struct.pack("<I", len(body)) + body
 
 
+def _riff_chunk(fourcc, payload):
+    out = fourcc + struct.pack("<I", len(payload)) + payload
+    if len(payload) & 1:
+        out += b"\x00"  # RIFF chunks are word-aligned
+    return out
+
+
+def make_webp_anim(width, height, delays_ms=(1000,), animated=True,
+                   include_anim=True):
+    """Build a minimal animated WEBP (VP8X + ANIM + ANMF frames)."""
+    flags = 0x02 if animated else 0x00
+    vp8x = bytes([flags, 0, 0, 0]) \
+        + (width - 1).to_bytes(3, "little") \
+        + (height - 1).to_bytes(3, "little")
+    body = b"WEBP" + _riff_chunk(b"VP8X", vp8x)
+    if include_anim:
+        body += _riff_chunk(b"ANIM", b"\x00" * 6)
+    for delay in delays_ms:
+        header = (0).to_bytes(3, "little") * 2 \
+            + (width - 1).to_bytes(3, "little") \
+            + (height - 1).to_bytes(3, "little") \
+            + delay.to_bytes(3, "little") + b"\x00"
+        body += _riff_chunk(b"ANMF", header + b"\x00" * 4)
+    return b"RIFF" + struct.pack("<I", len(body)) + body
+
+
+def make_gif(width, height, delays_cs=(100,)):
+    """Build a minimal GIF89a with one frame per delay (centiseconds)."""
+    out = b"GIF89a" + struct.pack("<HHBBB", width, height, 0, 0, 0)
+    for delay in delays_cs:
+        out += b"\x21\xf9\x04\x00" + struct.pack("<H", delay) \
+            + b"\x00\x00"
+        out += b"\x2c" + struct.pack("<HHHHB", 0, 0, width, height, 0)
+        out += b"\x02\x01\x00\x00"  # LZW code size, one sub-block, end
+    return out + b"\x3b"
+
+
 def _box(box_type, payload):
     return struct.pack(">I4s", 8 + len(payload), box_type) + payload
 
@@ -144,31 +185,44 @@ def _box(box_type, payload):
 def make_mp4(width=1920, height=1080, fps=30, duration=10,
              video_codec=b"avc1", audio_codec=b"mp4a",
              sample_rate=48000, pad_bytes=0, data_handler=False,
-             audio_object_type=None):
+             audio_object_type=None, audio=True, extra_tracks=(),
+             free_bytes=0, qt_version2=False):
     """Build a minimal MP4 with mvhd/tkhd/mdhd/hdlr/stsd/stts boxes."""
     mvhd = _box(b"mvhd", b"\x00\x00\x00\x00"
                 + struct.pack(">IIII", 0, 0, 1000, duration * 1000)
                 + b"\x00" * 80)
-    tkhd_payload = bytearray(92)
-    struct.pack_into(">II", tkhd_payload, 84,
-                     width << 16, height << 16)
-    tkhd = _box(b"tkhd", bytes(tkhd_payload))
 
-    def track(handler, codec, samples, rate=None):
+    def track(handler, codec, samples, rate=None,
+              track_width=None, track_height=None,
+              object_type=None, version2=False):
+        tkhd_payload = bytearray(92)
+        struct.pack_into(
+            ">II", tkhd_payload, 84,
+            (width if track_width is None else track_width) << 16,
+            (height if track_height is None else track_height) << 16)
+        tkhd = _box(b"tkhd", bytes(tkhd_payload))
         mdhd = _box(b"mdhd", b"\x00\x00\x00\x00"
                     + struct.pack(">IIII", 0, 0, 1000,
                                   duration * 1000)
                     + b"\x00" * 4)
         hdlr = _box(b"hdlr", b"\x00\x00\x00\x00" + b"\x00" * 4
                     + handler + b"\x00" * 12)
-        entry = bytearray(36)
+        entry = bytearray(96 if version2 else 36)
         if rate is not None:
-            struct.pack_into(">I", entry, 32, rate << 16)
-            if audio_object_type is not None:
+            if version2:
+                # QuickTime version-2 sound description: placeholder
+                # 1.0 at offset 32, real float64 rate at offset 40.
+                struct.pack_into(">H", entry, 16, 2)
+                struct.pack_into(">I", entry, 32, 1 << 16)
+                struct.pack_into(">I", entry, 36, 72)
+                struct.pack_into(">d", entry, 40, float(rate))
+            else:
+                struct.pack_into(">I", entry, 32, rate << 16)
+            if object_type is not None:
                 # esds box: ES_Descriptor wrapping a
                 # DecoderConfigDescriptor whose first byte is the
                 # objectTypeIndication (0x40 AAC, 0x6B MP3).
-                dec_config = bytes([audio_object_type, 0x15]) \
+                dec_config = bytes([object_type, 0x15]) \
                     + b"\x00" * 11
                 es_desc = b"\x00\x02\x00" + b"\x04" \
                     + bytes([len(dec_config)]) + dec_config
@@ -192,14 +246,102 @@ def make_mp4(width=1920, height=1080, fps=30, duration=10,
         mdia = _box(b"mdia", mdhd + hdlr + minf)
         return _box(b"trak", tkhd + mdia)
 
-    video = track(b"vide", video_codec, fps * duration)
-    audio = track(b"soun", audio_codec, duration * 50,
-                  rate=sample_rate)
-    moov = _box(b"moov", mvhd + video + audio)
+    tracks = [track(b"vide", video_codec, fps * duration)]
+    if audio:
+        tracks.append(track(
+            b"soun", audio_codec, duration * 50, rate=sample_rate,
+            object_type=audio_object_type, version2=qt_version2))
+    for extra in extra_tracks:
+        handler = extra.get("handler", b"vide")
+        samples = extra.get(
+            "samples",
+            extra.get("fps", fps) * duration
+            if handler == b"vide" else duration * 50)
+        tracks.append(track(
+            handler, extra.get("codec", b"avc1"), samples,
+            rate=extra.get("sample_rate"),
+            track_width=extra.get("width"),
+            track_height=extra.get("height"),
+            object_type=extra.get("audio_object_type"),
+            version2=extra.get("qt_version2", False)))
+    moov = _box(b"moov", mvhd + b"".join(tracks))
     ftyp = _box(b"ftyp", b"isom" + struct.pack(">I", 512)
                 + b"isomiso2")
+    free = _box(b"free", b"\x00" * free_bytes) if free_bytes else b""
     mdat = _box(b"mdat", b"\x00" * pad_bytes)
-    return ftyp + moov + mdat
+    return ftyp + moov + free + mdat
+
+
+def make_fragmented_mp4(width=1920, height=1080, fps=24,
+                        with_fragments=True):
+    """Build an empty-moov fragmented MP4 (OBS style).
+
+    The moov declares zero duration and no samples; the real
+    timing lives in two moof fragments with explicit trun sample
+    durations. Video timescale is fps*1000, so each frame lasts
+    1000 ticks; audio is AAC at 48 kHz, 1024 ticks per frame.
+    """
+    mvhd = _box(b"mvhd", b"\x00\x00\x00\x00"
+                + struct.pack(">IIII", 0, 0, 1000, 0)
+                + b"\x00" * 80)
+
+    def track(track_id, handler, codec, timescale, rate=None):
+        tkhd_payload = bytearray(92)
+        struct.pack_into(">I", tkhd_payload, 12, track_id)
+        struct.pack_into(">II", tkhd_payload, 84,
+                         width << 16, height << 16)
+        tkhd = _box(b"tkhd", bytes(tkhd_payload))
+        mdhd = _box(b"mdhd", b"\x00\x00\x00\x00"
+                    + struct.pack(">IIII", 0, 0, timescale, 0)
+                    + b"\x00" * 4)
+        hdlr = _box(b"hdlr", b"\x00\x00\x00\x00" + b"\x00" * 4
+                    + handler + b"\x00" * 12)
+        entry = bytearray(36)
+        if rate is not None:
+            struct.pack_into(">I", entry, 32, rate << 16)
+        struct.pack_into(">I4s", entry, 0, len(entry), codec)
+        stsd = _box(b"stsd", b"\x00\x00\x00\x00"
+                    + struct.pack(">I", 1) + bytes(entry))
+        stts = _box(b"stts", b"\x00\x00\x00\x00"
+                    + struct.pack(">I", 0))
+        mdia = _box(b"mdia", mdhd + hdlr
+                    + _box(b"minf", _box(b"stbl", stsd + stts)))
+        return _box(b"trak", tkhd + mdia)
+
+    def trex(track_id, default_duration):
+        return _box(b"trex", b"\x00\x00\x00\x00" + struct.pack(
+            ">IIIII", track_id, 1, default_duration, 0, 0))
+
+    moov = _box(b"moov", mvhd
+                + track(1, b"vide", b"avc1", fps * 1000)
+                + track(2, b"soun", b"mp4a", 48000, rate=48000)
+                + _box(b"mvex", trex(1, 1000) + trex(2, 1024)))
+    ftyp = _box(b"ftyp", b"isom" + struct.pack(">I", 512)
+                + b"isomiso6")
+
+    def traf(track_id, base_time, sample_count, sample_duration):
+        tfhd = _box(b"tfhd", b"\x00\x02\x00\x00"
+                    + struct.pack(">I", track_id))
+        tfdt = _box(b"tfdt", b"\x01\x00\x00\x00"
+                    + struct.pack(">Q", base_time))
+        samples = b"".join(
+            struct.pack(">II", sample_duration, 100)
+            for _ in range(sample_count))
+        trun = _box(b"trun", b"\x00\x00\x03\x01"
+                    + struct.pack(">Ii", sample_count, 0) + samples)
+        return _box(b"traf", tfhd + tfdt + trun)
+
+    fragments = b""
+    if with_fragments:
+        for index in range(2):
+            mfhd = _box(b"mfhd", b"\x00\x00\x00\x00"
+                        + struct.pack(">I", index + 1))
+            fragments += _box(
+                b"moof", mfhd
+                + traf(1, index * fps * 1000, fps, 1000)
+                + traf(2, index * 47 * 1024, 47, 1024))
+            fragments += _box(b"mdat", b"\x00" * 4096)
+    return ftyp + moov + fragments
 
 
 def _asf_object(guid, payload):
@@ -209,7 +351,7 @@ def _asf_object(guid, payload):
 def make_wmv(width=1280, height=720, fps=30, duration=1,
              video_codec=b"WMV2", audio_tag=0x0161,
              sample_rate=48000, packet_size=32768,
-             frame_times_ms=None):
+             frame_times_ms=None, audio=True, extra_streams=()):
     """Build a minimal ASF/WMV: header objects + data packets.
 
     One packet per video frame; each packet carries a single video
@@ -238,15 +380,36 @@ def make_wmv(width=1280, height=720, fps=30, duration=1,
                           stream_number, 0)
             + type_data)
 
-    bitmap = struct.pack("<IiiHH", 40, width, height, 1, 24) \
-        + video_codec + b"\x00" * 20
-    video_type = struct.pack("<IIBH", width, height, 2,
-                             len(bitmap)) + bitmap
-    audio_type = struct.pack("<HHIIHHH", audio_tag, 2, sample_rate,
-                             16000, 682, 16, 0)
+    def video_type(stream_width, stream_height, codec):
+        bitmap = struct.pack("<IiiHH", 40, stream_width,
+                             stream_height, 1, 24) \
+            + codec + b"\x00" * 20
+        return struct.pack("<IIBH", stream_width, stream_height, 2,
+                           len(bitmap)) + bitmap
+
+    def audio_type(tag, rate):
+        return struct.pack("<HHIIHHH", tag, 2, rate,
+                           16000, 682, 16, 0)
+
     objects = [file_props,
-               stream_props(srd.ASF_VIDEO_MEDIA_GUID, 1, video_type),
-               stream_props(srd.ASF_AUDIO_MEDIA_GUID, 2, audio_type)]
+               stream_props(srd.ASF_VIDEO_MEDIA_GUID, 1,
+                            video_type(width, height, video_codec))]
+    if audio:
+        objects.append(stream_props(
+            srd.ASF_AUDIO_MEDIA_GUID, 2,
+            audio_type(audio_tag, sample_rate)))
+    for extra in extra_streams:
+        if extra.get("kind") == "audio":
+            objects.append(stream_props(
+                srd.ASF_AUDIO_MEDIA_GUID, extra.get("stream", 3),
+                audio_type(extra.get("audio_tag", 0x0161),
+                           extra.get("sample_rate", 48000))))
+        else:
+            objects.append(stream_props(
+                srd.ASF_VIDEO_MEDIA_GUID, extra.get("stream", 3),
+                video_type(extra.get("width", width),
+                           extra.get("height", height),
+                           extra.get("video_codec", video_codec))))
     header_body = b"".join(objects)
     header = srd.ASF_HEADER_GUID + struct.pack(
         "<QIBB", 30 + len(header_body), len(objects), 1, 2) \
@@ -267,6 +430,76 @@ def make_wmv(width=1280, height=720, fps=30, duration=1,
                        b"\x00" * 16 + struct.pack("<QH", frames, 0x101)
                        + packets)
     return header + data
+
+
+def _ebml_size(length):
+    for size_len in range(1, 9):
+        if length < (1 << (7 * size_len)) - 1:
+            return (length | (1 << (7 * size_len))).to_bytes(
+                size_len, "big")
+    raise ValueError("EBML element too large for fixture")
+
+
+def _ebml(element_id, payload, unknown_size=False):
+    size = b"\xff" if unknown_size else _ebml_size(len(payload))
+    return element_id + size + payload
+
+
+def _ebml_uint(element_id, value):
+    length = max(1, (value.bit_length() + 7) // 8)
+    return _ebml(element_id, value.to_bytes(length, "big"))
+
+
+def make_webm(width=1170, height=658, duration=10,
+              timestamp_scale=1000000, doc_type=b"webm",
+              include_duration=True, segment_unknown=True,
+              cluster_before_metadata=False):
+    """Build a minimal WEBM: EBML header + Segment(Info, Tracks).
+
+    With cluster_before_metadata, an unknown-size Cluster precedes
+    Info/Tracks in the byte stream and only the SeekHead points at
+    them, as in files whose metadata sits behind the media data.
+    """
+    header = _ebml(b"\x1a\x45\xdf\xa3",
+                   _ebml(b"\x42\x82", doc_type)
+                   + _ebml_uint(b"\x42\x87", 4)
+                   + _ebml_uint(b"\x42\x85", 2))
+    info_payload = _ebml_uint(b"\x2a\xd7\xb1", timestamp_scale)
+    if include_duration:
+        raw_duration = duration * 1_000_000_000 / timestamp_scale
+        info_payload += _ebml(b"\x44\x89",
+                              struct.pack(">d", raw_duration))
+    info = _ebml(b"\x15\x49\xa9\x66", info_payload)
+    video = _ebml(b"\xe0", _ebml_uint(b"\xb0", width)
+                  + _ebml_uint(b"\xba", height))
+    track = _ebml(b"\xae", _ebml_uint(b"\xd7", 1)
+                  + _ebml_uint(b"\x83", 1)
+                  + _ebml(b"\x86", b"V_VP9") + video)
+    tracks = _ebml(b"\x16\x54\xae\x6b", track)
+    if cluster_before_metadata:
+        cluster = _ebml(b"\x1f\x43\xb6\x75", b"\x00" * 16,
+                        unknown_size=True)
+        # Seek positions are relative to the Segment body; the
+        # SeekHead length depends on the positions themselves, so
+        # iterate until the encoded lengths settle.
+        seek_head = b""
+        for _ in range(4):
+            info_pos = len(seek_head) + len(cluster)
+            tracks_pos = info_pos + len(info)
+            seek_head = _ebml(
+                b"\x11\x4d\x9b\x74",
+                _ebml(b"\x4d\xbb",
+                      _ebml(b"\x53\xab", b"\x15\x49\xa9\x66")
+                      + _ebml_uint(b"\x53\xac", info_pos))
+                + _ebml(b"\x4d\xbb",
+                        _ebml(b"\x53\xab", b"\x16\x54\xae\x6b")
+                        + _ebml_uint(b"\x53\xac", tracks_pos)))
+        segment_body = seek_head + cluster + info + tracks
+    else:
+        segment_body = info + tracks
+    segment = _ebml(b"\x18\x53\x80\x67", segment_body,
+                    unknown_size=segment_unknown)
+    return header + segment
 
 
 # ---------------------------------------------------------------------------
@@ -503,6 +736,131 @@ class TestBuildChecks(DoctorTestCase):
         code, payload = self.check_json()
         self.assert_code(payload, "SRD008")
 
+    def test_bundled_dll_arch_mismatch_is_error(self):
+        self.write("game.exe", make_pe(imports=["fmod.dll"],
+                                       delay_imports=["nvapi64.dll"]))
+        self.write("fmod.dll", make_pe(machine=0x014C))
+        self.write("nvapi64.dll", make_pe(machine=0x014C))
+        code, payload = self.check_json()
+        self.assertEqual(code, 1)
+        self.assertEqual(self.codes(payload).count("SRD005"), 2)
+        self.assert_no_code(payload, "SRD006")
+        self.assert_no_code(payload, "SRD007")
+
+    def test_windows_system_dlls_not_missing(self):
+        self.write("game.exe", make_pe(imports=[
+            "wintrust.dll", "shcore.dll", "propsys.dll", "userenv.dll",
+            "netapi32.dll", "mswsock.dll", "sechost.dll", "win32u.dll",
+            "gdi32full.dll", "bcryptprimitives.dll", "dbghelp.dll",
+            "avrt.dll", "mmdevapi.dll", "dxva2.dll", "evr.dll",
+            "wlanapi.dll", "wtsapi32.dll", "mscoree.dll", "dxcore.dll",
+            "d3d8.dll", "ddraw.dll", "dinput.dll", "imagehlp.dll",
+            "cryptbase.dll", "msasn1.dll", "sspicli.dll",
+            "vulkan-1.dll", "kernel.appcore.dll", "xaudio2_8.dll",
+            "xaudio2_9.dll"],
+            delay_imports=["wintrust.dll"]))
+        code, payload = self.check_json()
+        self.assertEqual(code, 0)
+        self.assert_no_code(payload, "SRD006")
+        self.assert_no_code(payload, "SRD007")
+
+    def test_redistributable_dlls_are_not_system(self):
+        self.write("game.exe", make_pe(imports=[
+            "xaudio2_7.dll", "xinput1_3.dll", "d3dcompiler_47.dll"]))
+        code, payload = self.check_json()
+        self.assertEqual(code, 1)
+        self.assertEqual(self.codes(payload).count("SRD006"), 3)
+
+    def test_corrupt_import_structure_warns(self):
+        # Import directory RVA pointing outside every section.
+        blob = bytearray(make_pe(imports=["fmod.dll"]))
+        struct.pack_into("<I", blob, 64 + 4 + 20 + 112 + 8, 0x7FFF0000)
+        self.write("game.exe", bytes(blob))
+        code, payload = self.check_json()
+        self.assert_code(payload, "SRD008")
+        self.assert_no_code(payload, "SRD002")
+        self.assert_no_code(payload, "SRD006")
+        # Optional header too small to hold the data directories.
+        blob = bytearray(make_pe(imports=["fmod.dll"]))
+        struct.pack_into("<H", blob, 64 + 4 + 16, 2)
+        self.write("game.exe", bytes(blob))
+        code, payload = self.check_json()
+        self.assert_code(payload, "SRD008")
+
+    def test_import_name_rva_zero_warns_not_mz(self):
+        blob = bytearray(make_pe(imports=["fmod.dll"]))
+        # First descriptor name RVA (section raw 512, +12) := 0.
+        struct.pack_into("<I", blob, 512 + 12, 0)
+        self.write("game.exe", bytes(blob))
+        code, payload = self.check_json()
+        self.assert_code(payload, "SRD008")
+        self.assert_no_code(payload, "SRD006")
+
+    def test_truncated_import_table_warns(self):
+        self.write("game.exe", make_pe(imports=["fmod.dll"])[:600])
+        code, payload = self.check_json()
+        self.assert_code(payload, "SRD008")
+
+    def test_unterminated_import_name_warns(self):
+        blob = bytearray(make_pe(imports=["fmod.dll"]))
+        # Overwrite the name and everything after it with non-NUL
+        # bytes so the string is never terminated.
+        blob[512 + 512:] = b"A" * (len(blob) - 1024)
+        self.write("game.exe", bytes(blob))
+        code, payload = self.check_json()
+        self.assert_code(payload, "SRD008")
+        self.assert_no_code(payload, "SRD006")
+
+    def test_corrupt_bundled_dll_does_not_satisfy(self):
+        self.write("game.exe", make_pe(imports=["fmod.dll"]))
+        self.write("fmod.dll", b"this is not a PE file at all")
+        code, payload = self.check_json()
+        self.assertEqual(code, 1)
+        self.assert_code(payload, "SRD006")
+        self.assert_code(payload, "SRD008")
+
+    def test_corrupt_steam_api_does_not_satisfy(self):
+        self.write("steam_api64.dll", b"garbage, not a PE")
+        code, payload = self.check_json("--require-steam-api")
+        self.assertEqual(code, 1)
+        self.assert_code(payload, "SRD004")
+
+    def test_helper_beside_executable_no_loader_warning(self):
+        self.write("game.exe", make_pe(imports=["KERNEL32.dll"]))
+        self.write("plugins/plugin.dll", make_pe(imports=["helper.dll"]))
+        self.write("helper.dll", make_pe())
+        code, payload = self.check_json()
+        self.assert_no_code(payload, "SRD006")
+        self.assert_no_code(payload, "SRD041")
+
+    def test_duplicate_import_reported_once(self):
+        self.write("game.exe", make_pe(
+            imports=["fmod.dll", "fmod.dll", "FMOD.dll"]))
+        code, payload = self.check_json()
+        self.assertEqual(self.codes(payload).count("SRD006"), 1)
+
+    def test_path_import_matches_shipped_path(self):
+        self.write("game.exe", make_pe(imports=["libs\\fmod.dll"]))
+        self.write("libs/fmod.dll", make_pe())
+        code, payload = self.check_json()
+        self.assert_no_code(payload, "SRD006")
+        self.assert_no_code(payload, "SRD041")
+
+    def test_dll_flag_exe_is_not_executable(self):
+        # setUp's game.exe is replaced by a DLL-flagged binary.
+        self.write("game.exe", make_pe(characteristics=0x2000))
+        code, payload = self.check_json()
+        self.assertEqual(code, 1)
+        self.assert_code(payload, "SRD002")
+        self.assert_code(payload, "SRD008")
+
+    def test_machine_zero_exe_is_not_executable(self):
+        self.write("game.exe", make_pe(machine=0))
+        code, payload = self.check_json()
+        self.assertEqual(code, 1)
+        self.assert_code(payload, "SRD002")
+        self.assert_code(payload, "SRD008")
+
     def test_debug_symbols_and_donotship(self):
         self.write("game.pdb", b"symbols")
         self.write("Game_BurstDebugInformation_DoNotShip/x.txt", "x")
@@ -587,15 +945,103 @@ class TestBuildChecks(DoctorTestCase):
         code, payload = self.check_json()
         self.assert_no_code(payload, "SRD013")
 
+    def test_quoted_and_prefixed_secret_keys_found(self):
+        value = "correct-horse-battery"
+        cases = [
+            '{"api_key": "%s"}' % value,
+            "'password': %s" % value,
+            '"client_secret" = "%s"' % value,
+            "DB_PASSWORD=%s" % value,
+            "client_secret=%s" % value,
+            "aws_secret_access_key=%s" % value,
+            "my_secret=%s" % value,
+            "secret_key=%s" % value,
+            "private_token=%s" % value,
+            "clientSecret=%s" % value,
+        ]
+        for i, text in enumerate(cases):
+            self.write("case%02d.txt" % i, text)
+        code, payload = self.check_json()
+        self.assertEqual(code, 1)
+        self.assertEqual(self.codes(payload).count("SRD013"), len(cases))
+        self.assertNotIn(value, json.dumps(payload))
+
+    def test_descriptor_secret_keys_ok(self):
+        value = "correct-horse-battery"
+        self.write("a.txt", "access_token_count=%s" % value)
+        self.write("b.txt", "api_key_label=%s" % value)
+        code, payload = self.check_json()
+        self.assert_no_code(payload, "SRD013")
+
+    def test_utf16_secret_content_found(self):
+        assignment = "pass" + "word = 'correct-horse-battery'\n"
+        self.write("le_bom.ini",
+                   b"\xff\xfe" + assignment.encode("utf-16-le"))
+        self.write("be_bom.ini",
+                   b"\xfe\xff" + assignment.encode("utf-16-be"))
+        self.write("le.ini", assignment.encode("utf-16-le"))
+        self.write("be.ini", assignment.encode("utf-16-be"))
+        code, payload = self.check_json()
+        self.assertEqual(code, 1)
+        self.assertEqual(self.codes(payload).count("SRD013"), 4)
+
+    def test_new_secret_token_formats_found(self):
+        cases = [
+            "eyJ" + "a" * 12 + "." + "b" * 12 + "." + "c" * 12,
+            "AIza" + "A" * 35,
+            "sk_live_" + "A" * 24,
+            "sk-proj-" + "A" * 32,
+            "Authorization: Bearer AbCdEfGhIjKlMnOpQrStUvWx",
+            "https://user:correct-horse@example.invalid/path",
+            "ASIA" + "Z" * 16,
+        ]
+        for i, text in enumerate(cases):
+            self.write("token%02d.txt" % i, text)
+        code, payload = self.check_json()
+        self.assertEqual(code, 1)
+        self.assertEqual(self.codes(payload).count("SRD013"), len(cases))
+
+    def test_placeholder_and_nonliteral_assignments_ok(self):
+        cases = [
+            "api_key = TODO_replace_me",
+            "api_key = test-value-1234",
+            "api_key = dummy-value-1234",
+            "api_key = get_api_key()",
+            "api_key = config_value",
+            "password = settings.password",
+            "token = authToken",
+            "Authorization: Bearer your-token-here-1234",
+            "https://user:your-password@example.invalid/path",
+        ]
+        for i, text in enumerate(cases):
+            self.write("ok%02d.txt" % i, text)
+        code, payload = self.check_json()
+        self.assert_no_code(payload, "SRD013")
+
+    def test_large_binary_partial_scan_info(self):
+        assignment = "\npass" + "word = 'correct-horse-battery'\n"
+        self.write("huge.dat", b"\x00" + b"a" * (5 * srd.MIB)
+                   + assignment.encode("utf-8"))
+        code, payload = self.check_json()
+        self.assert_no_code(payload, "SRD013")
+        self.assert_code(payload, "SRD042")
+
     def test_secret_prefilter_keyword_mapping(self):
         # Every pattern kind must be reachable through its prefilter
         # keywords, in every ASCII case variant the regex accepts.
         samples = {
             "private key block":
                 "-----BEGIN RSA PRIVATE " + "KEY-----",
-            "AWS access key id": "AKIA" + "Z" * 16,
+            "AWS access key id": "ASIA" + "Z" * 16,
             "GitHub token": "ghp_" + "A" * 20,
             "Slack token": "xoxb-" + "1" * 10,
+            "JWT": "eyJ" + "a" * 12 + "." + "b" * 12 + "." + "c" * 12,
+            "Google API key": "AIza" + "A" * 35,
+            "Stripe live key": "sk_live_" + "A" * 24,
+            "OpenAI API key": "sk-proj-" + "A" * 32,
+            "Bearer token": "Authorization: Bearer " + "A" * 24,
+            "URL basic-auth password":
+                "https://user:correct-horse@example.invalid/path",
         }
         for kind, sample in samples.items():
             kinds, _assignment = srd._secret_candidates(
@@ -643,7 +1089,8 @@ class TestBuildChecks(DoctorTestCase):
             self.assertEqual(files["a.txt"], ("a.txt", 1))
             self.assertEqual(files["sub/deep/b.txt"],
                              ("sub/deep/b.txt", 2))
-            self.assertEqual(files["sub/c.txt"], ("sub/C.txt", 3))
+            # Keys keep exact case so case-only duplicates survive.
+            self.assertEqual(files["sub/C.txt"], ("sub/C.txt", 3))
 
     def test_large_file_and_total(self):
         self.write("big.pak", b"\x00" * (2 * srd.MIB))
@@ -818,6 +1265,95 @@ class TestAssets(DoctorTestCase):
         self.write_asset("header_capsule.png", b"not an image at all")
         code, payload = self.check_assets()
         self.assert_code(payload, "SRD032")
+        # Corrupt artwork does not satisfy the required slot.
+        self.assert_code(payload, "SRD025")
+        self.assertEqual(code, 1)
+
+    def test_corrupt_screenshots_do_not_count(self):
+        self.write_full_set()
+        for i in range(5):
+            self.write_asset("screenshot_%d.png" % i, b"broken bytes")
+        code, payload = self.check_assets()
+        self.assert_code(payload, "SRD028")
+        self.assertEqual(code, 1)
+
+    def test_truncated_png_does_not_pass(self):
+        self.write_full_set()
+        # IHDR only: no IDAT, no IEND.
+        self.write_asset("header_capsule.png", make_png(920, 430)[:33])
+        code, payload = self.check_assets()
+        self.assert_code(payload, "SRD032")
+        self.assert_code(payload, "SRD025")
+        self.assertEqual(code, 1)
+
+    def test_keyword_substring_false_positives(self):
+        self.write_full_set()
+        for name in ("domain.png", "superhero.png", "smalltown.png",
+                     "headerless.png", "verticality.png",
+                     "logotype.png"):
+            self.write_asset(name, make_png(100, 100))
+        code, payload = self.check_assets()
+        self.assertEqual(payload["summary"]["errors"], 0, payload)
+        self.assert_no_code(payload, "SRD026")
+        self.assertEqual(
+            self.codes(payload).count("SRD031"), 6, payload)
+
+    def test_folder_named_assets_recognised(self):
+        self.write_asset("header/image.png", make_png(920, 430))
+        self.write_asset("small/image.png", make_png(462, 174))
+        self.write_asset("main/image.jpg", make_jpeg(1232, 706))
+        self.write_asset("vertical/image.png", make_png(748, 896))
+        self.write_asset("library_capsule/image.png",
+                         make_png(600, 900))
+        self.write_asset("library_header/image.png",
+                         make_png(920, 430))
+        self.write_asset("hero/image.png", make_png(3840, 1240))
+        self.write_asset("logo/image.png",
+                         make_png(1280, 400, color_type=6))
+        for i in range(5):
+            self.write_asset("screenshots/%d.png" % i,
+                             make_png(1920, 1080) + bytes([i]))
+        code, payload = self.check_assets()
+        self.assertEqual(payload["summary"]["errors"], 0, payload)
+        self.assertEqual(code, 0)
+
+    def test_artwork_format_and_extension_mismatch(self):
+        self.write_full_set()
+        # WebP capsule: right size, wrong format.
+        self.write_asset("header_capsule.webp",
+                         make_webp_vp8x(920, 430))
+        (self.assets / "header_capsule.png").unlink()
+        # PNG contents under a .jpg name.
+        self.write_asset("main_capsule.jpg", make_png(1232, 706))
+        code, payload = self.check_assets()
+        warnings = [f for f in payload["findings"]
+                    if f["code"] == "SRD032"]
+        self.assertEqual(len(warnings), 2, payload)
+        self.assertEqual(payload["summary"]["errors"], 0, payload)
+
+    def test_unsupported_extension_info(self):
+        self.write_full_set()
+        (self.assets / "header_capsule.png").unlink()
+        self.write_asset("header_capsule.tiff", b"II*\x00" + b"\x00" * 32)
+        code, payload = self.check_assets()
+        self.assert_code(payload, "SRD031")
+        self.assert_code(payload, "SRD025")
+        self.assertEqual(code, 1)
+
+    @unittest.skipUnless(hasattr(os, "symlink"), "symlink")
+    def test_symlink_asset_info(self):
+        self.write_full_set()
+        target = self.write("real_header.png", make_png(920, 430),
+                            base=self.root)
+        (self.assets / "header_capsule.png").unlink()
+        try:
+            os.symlink(target, self.assets / "header_capsule.png")
+        except OSError:
+            self.skipTest("symlink not permitted")
+        code, payload = self.check_assets()
+        self.assert_code(payload, "SRD031")
+        self.assert_code(payload, "SRD025")
+        self.assertEqual(code, 1)
 
     def test_no_trailer_is_info(self):
         self.write_full_set()
@@ -1022,6 +1558,112 @@ class TestAssets(DoctorTestCase):
         code, payload = self.check_assets()
         self.assert_code(payload, "SRD046")
 
+    def test_fragmented_mp4_trailer_is_checked(self):
+        self.write_full_set()
+        # Empty-moov fragmented MP4 at 24 fps and a tiny bitrate:
+        # timing comes from the moof fragments, so both warnings
+        # must fire instead of a silent clean pass.
+        self.write_asset("trailer.mp4", make_fragmented_mp4())
+        code, payload = self.check_assets()
+        self.assert_no_code(payload, "SRD046")
+        self.assert_code(payload, "SRD049")
+        self.assert_code(payload, "SRD050")
+        # Fragmented with no readable fragments at all: fps and
+        # bitrate are unverifiable and must say so.
+        self.write_asset("trailer.mp4",
+                         make_fragmented_mp4(with_fragments=False))
+        code, payload = self.check_assets()
+        self.assert_code(payload, "SRD049")
+        self.assert_code(payload, "SRD050")
+
+    def test_trailer_documents_are_not_trailers(self):
+        self.write_full_set()
+        self.write_asset("trailer_notes.txt", b"notes")
+        self.write_asset("trailer_script.docx", b"PK\x03\x04")
+        self.write_asset("notatrailer.txt", b"notes")
+        self.write_asset("notatrailer.avi", b"RIFF" + b"\x00" * 100)
+        code, payload = self.check_assets()
+        self.assert_no_code(payload, "SRD045")
+        # None of them counts as the required trailer either.
+        self.assert_code(payload, "SRD044")
+
+    def test_trailer_second_tracks_are_checked(self):
+        self.write_full_set()
+        self.write_asset("trailer.mp4", make_mp4(
+            pad_bytes=7 * srd.MIB,
+            extra_tracks=(
+                {"handler": b"vide", "codec": b"hvc1",
+                 "width": 2560, "height": 1080, "fps": 24},
+                {"handler": b"soun", "codec": b"ac-3",
+                 "sample_rate": 32000},
+            )))
+        code, payload = self.check_assets()
+        self.assert_code(payload, "SRD047")  # second video oversized
+        self.assert_code(payload, "SRD049")  # second video 24 fps
+        # Second video codec plus second audio codec.
+        self.assertEqual(self.codes(payload).count("SRD051"), 2)
+        self.assert_code(payload, "SRD052")  # second audio 32 kHz
+        # WMV streams get the same all-tracks treatment.
+        self.write_asset("trailer.mp4", make_mp4(
+            pad_bytes=7 * srd.MIB))
+        self.write_asset("trailer.wmv", make_wmv(extra_streams=(
+            {"kind": "video", "stream": 3, "width": 2560,
+             "height": 1080, "video_codec": b"H264"},
+            {"kind": "audio", "stream": 4, "audio_tag": 0x00FF,
+             "sample_rate": 32000},
+        )))
+        code, payload = self.check_assets()
+        self.assert_code(payload, "SRD047")
+        self.assert_code(payload, "SRD052")
+
+    def test_trailer_padding_does_not_inflate_bitrate(self):
+        self.write_full_set()
+        # 10 s trailer whose bulk is a free box: real media is
+        # far below 5,000 Kbps.
+        self.write_asset("trailer.mp4",
+                         make_mp4(free_bytes=7 * srd.MIB))
+        code, payload = self.check_assets()
+        self.assert_code(payload, "SRD050")
+        # Trailing zero padding likewise.
+        self.write_asset("trailer.mp4",
+                         make_mp4() + b"\x00" * (7 * srd.MIB))
+        code, payload = self.check_assets()
+        self.assert_no_code(payload, "SRD046")
+        self.assert_code(payload, "SRD050")
+        # WMV: bytes past the Data Object are padding.
+        wmv = make_wmv(packet_size=1024)
+        path = self.write_asset("trailer.wmv",
+                                wmv + b"\x00" * (2 * srd.MIB))
+        info = srd.asf_trailer_info(path, len(wmv) + 2 * srd.MIB)
+        self.assertEqual(info.media_bytes, len(wmv))
+
+    def test_lpcm_sample_rate_is_read_correctly(self):
+        self.write_full_set()
+        self.write_asset("trailer.mov", make_mp4(
+            pad_bytes=7 * srd.MIB, audio_codec=b"lpcm",
+            sample_rate=96000, qt_version2=True))
+        code, payload = self.check_assets()
+        self.assert_code(payload, "SRD051")  # not AAC
+        messages = [f["message"] for f in payload["findings"]
+                    if f["code"] == "SRD052"]
+        self.assertEqual(len(messages), 1, payload)
+        self.assertIn("96000 Hz", messages[0])
+
+    def test_trailer_minimum_resolution_and_no_audio(self):
+        self.write_full_set()
+        self.write_asset("trailer.mp4", make_mp4(
+            width=320, height=180, pad_bytes=7 * srd.MIB))
+        code, payload = self.check_assets()
+        self.assert_code(payload, "SRD047")  # below 1280x720
+        self.assert_no_code(payload, "SRD048")  # still 16:9
+        self.write_asset("trailer.mp4", make_mp4(
+            pad_bytes=7 * srd.MIB, audio=False))
+        code, payload = self.check_assets()
+        self.assert_code(payload, "SRD051")  # no audio track
+        self.write_asset("trailer.wmv", make_wmv(audio=False))
+        code, payload = self.check_assets()
+        self.assert_code(payload, "SRD051")
+
     def test_duplicate_screenshot(self):
         self.write_full_set()
         same = make_png(1920, 1080) + b"\x07"
@@ -1029,6 +1671,150 @@ class TestAssets(DoctorTestCase):
         self.write_asset("screenshot_4.png", same)
         code, payload = self.check_assets()
         self.assertEqual(self.codes(payload).count("SRD053"), 1)
+
+    def test_good_description_assets_pass(self):
+        self.write_full_set()
+        self.write_asset("description_feature.png", make_png(1170, 400))
+        # Exactly 12 seconds of GIF is still allowed.
+        self.write_asset("description_anim.gif",
+                         make_gif(1170, 400, delays_cs=(600, 600)))
+        self.write_asset("description/clip.webm",
+                         make_webm(width=1170, duration=12))
+        code, payload = self.check_assets()
+        self.assertEqual(code, 0, payload)
+        for code_id in ("SRD054", "SRD055", "SRD056", "SRD057",
+                        "SRD058", "SRD059", "SRD060"):
+            self.assert_no_code(payload, code_id)
+
+    def test_description_asset_warnings(self):
+        self.write_full_set()
+        self.write_asset("description_small.png", make_png(800, 400))
+        self.write_asset("description_huge.png",
+                         make_png(5000, 400) + b"\x00" * (5 * srd.MIB))
+        self.write_asset("description_photo.bmp", b"BM" + b"\x00" * 100)
+        self.write_asset("description_broken.png", b"not an image")
+        code, payload = self.check_assets()
+        self.assertEqual(code, 0)  # warnings only, fail-on=error
+        for code_id in ("SRD054", "SRD055", "SRD056", "SRD057",
+                        "SRD060"):
+            self.assert_code(payload, code_id)
+
+    def test_description_animation_too_long(self):
+        self.write_full_set()
+        self.write_asset("description_anim.gif",
+                         make_gif(1170, 400, delays_cs=(700, 700)))
+        self.write_asset("description_clip.mp4",
+                         make_mp4(width=1170, height=658, duration=13))
+        code, payload = self.check_assets()
+        self.assertEqual(self.codes(payload).count("SRD058"), 2)
+
+    def test_description_webp_animation_within_limit(self):
+        self.write_full_set()
+        # Exactly 12 seconds of animated WEBP is still allowed,
+        # and a static WEBP has no duration to check.
+        self.write_asset("description_anim.webp",
+                         make_webp_anim(1170, 400,
+                                        delays_ms=(6000, 6000)))
+        self.write_asset("description_still.webp",
+                         make_webp_vp8l(1170, 400))
+        code, payload = self.check_assets()
+        self.assertEqual(code, 0, payload)
+        self.assert_no_code(payload, "SRD058")
+        self.assert_no_code(payload, "SRD060")
+
+    def test_description_webp_animation_too_long(self):
+        self.write_full_set()
+        self.write_asset("description_anim.webp",
+                         make_webp_anim(1170, 400,
+                                        delays_ms=(7000, 6000)))
+        code, payload = self.check_assets()
+        self.assertEqual(self.codes(payload).count("SRD058"), 1)
+        self.assert_no_code(payload, "SRD060")
+
+    def test_description_webp_animation_corrupt(self):
+        self.write_full_set()
+        # Animation flag set but no ANIM chunk.
+        self.write_asset("description_noanim.webp",
+                         make_webp_anim(1170, 400, include_anim=False))
+        # ANMF frames present but the animation flag is clear.
+        self.write_asset("description_noflag.webp",
+                         make_webp_anim(1170, 400, animated=False))
+        # ANMF chunk shorter than its 16-byte frame header.
+        broken = bytearray(make_webp_anim(1170, 400))
+        anmf_at = broken.find(b"ANMF")
+        struct.pack_into("<I", broken, anmf_at + 4, 8)
+        self.write_asset("description_short.webp", bytes(broken))
+        code, payload = self.check_assets()
+        self.assertEqual(self.codes(payload).count("SRD060"), 3)
+        self.assert_no_code(payload, "SRD058")
+
+    def test_description_webm_warnings(self):
+        self.write_full_set()
+        self.write_asset("description_small.webm",
+                         make_webm(width=800, duration=10))
+        self.write_asset("description_huge.webm",
+                         make_webm(width=5000, duration=10))
+        # A non-default TimestampScale still yields real seconds.
+        self.write_asset("description_long.webm",
+                         make_webm(width=1170, duration=13,
+                                   timestamp_scale=1000))
+        self.write_asset("description_broken.webm",
+                         b"\x1a\x45\xdf\xa3" + b"\x00" * 100)
+        self.write_asset("description_matroska.webm",
+                         make_webm(doc_type=b"matroska"))
+        code, payload = self.check_assets()
+        self.assertEqual(code, 0)  # warnings only, fail-on=error
+        self.assertEqual(self.codes(payload).count("SRD055"), 1)
+        self.assertEqual(self.codes(payload).count("SRD056"), 1)
+        self.assertEqual(self.codes(payload).count("SRD058"), 1)
+        self.assertEqual(self.codes(payload).count("SRD060"), 2)
+
+    def test_description_webm_without_duration(self):
+        self.write_full_set()
+        # No Duration element: length stays unknown (no SRD058)
+        # and the file is not corrupt (no SRD060), but the width
+        # is still checked.
+        self.write_asset("description/clip.webm",
+                         make_webm(width=800, include_duration=False))
+        code, payload = self.check_assets()
+        self.assert_code(payload, "SRD055")
+        self.assert_no_code(payload, "SRD058")
+        self.assert_no_code(payload, "SRD060")
+
+    def test_description_webm_metadata_behind_cluster(self):
+        self.write_full_set()
+        self.write_asset(
+            "description/clip.webm",
+            make_webm(width=800, duration=13,
+                      cluster_before_metadata=True))
+        code, payload = self.check_assets()
+        self.assert_code(payload, "SRD055")
+        self.assert_code(payload, "SRD058")
+        self.assert_no_code(payload, "SRD060")
+
+    def test_description_webm_corrupt_sizes(self):
+        self.write_full_set()
+        # An element size running past its parent must warn, not
+        # crash or read out of bounds.
+        broken = bytearray(make_webm())
+        segment_at = broken.find(b"\x18\x53\x80\x67")
+        info_at = broken.find(b"\x15\x49\xa9\x66", segment_at)
+        broken[info_at + 4] = 0xFE  # Info size: 0x7E, overruns file
+        self.write_asset("description/clip.webm", bytes(broken))
+        code, payload = self.check_assets()
+        self.assert_code(payload, "SRD060")
+
+    def test_description_gif_screenshot_total(self):
+        self.write_full_set()
+        for i in range(5):
+            self.write_asset(
+                "screenshot_%d.png" % i,
+                make_png(1920, 1080) + b"\x00" * (3 * srd.MIB)
+                + bytes([i]))
+        self.write_asset("description_anim.gif",
+                         make_gif(1170, 400, delays_cs=(100,)))
+        code, payload = self.check_assets()
+        self.assert_code(payload, "SRD059")
 
     def test_corrupt_screenshot(self):
         self.write_full_set()
@@ -1066,14 +1852,31 @@ class TestImageParsers(DoctorTestCase):
             self.assertEqual((webp.format, webp.width, webp.height),
                              ("webp", 50, 60), builder.__name__)
         gif = self.info("a.gif", b"GIF89a" + struct.pack("<HH", 7, 9)
-                        + b"\x00" * 10)
+                        + b"\x00" * 10 + b"\x3b")
         self.assertEqual((gif.width, gif.height), (7, 9))
         bmp_head = bytearray(54)
         bmp_head[0:2] = b"BM"
+        struct.pack_into("<I", bmp_head, 2, 54)
         struct.pack_into("<I", bmp_head, 14, 40)
         struct.pack_into("<ii", bmp_head, 18, 11, -13)
         bmp = self.info("a.bmp", bytes(bmp_head))
         self.assertEqual((bmp.width, bmp.height), (11, 13))
+
+    def test_truncated_images_rejected(self):
+        self.assertIsNone(self.info("a.png", make_png(10, 20)[:33]))
+        self.assertIsNone(self.info("a.jpg", make_jpeg(10, 20)[:-2]))
+        self.assertIsNone(self.info(
+            "a.gif", b"GIF89a" + struct.pack("<HH", 7, 9)
+            + b"\x00" * 10))
+
+    def test_jpeg_sof_behind_large_comments(self):
+        comment = b"\xff\xfe" + struct.pack(">H", 60000) \
+            + b"\x00" * 59998
+        data = b"\xff\xd8" + comment + comment \
+            + make_jpeg(30, 40)[2:]
+        jpeg = self.info("a.jpg", data)
+        self.assertEqual((jpeg.format, jpeg.width, jpeg.height),
+                         ("jpeg", 30, 40))
 
     def test_classify_asset(self):
         self.assertEqual(srd.classify_asset("library_header.png"),
@@ -1084,6 +1887,16 @@ class TestImageParsers(DoctorTestCase):
         self.assertEqual(srd.classify_asset("screenshot-01.jpg"),
                          "screenshot")
         self.assertIsNone(srd.classify_asset("texture.png"))
+        # Whole-word matching: substrings must not classify.
+        for name in ("domain.png", "superhero.png", "smalltown.png",
+                     "headerless.png", "verticality.png",
+                     "logotype.png"):
+            self.assertIsNone(srd.classify_asset(name), name)
+        self.assertEqual(
+            srd.classify_asset("1.png", ("screenshots",)),
+            "screenshot")
+        self.assertEqual(
+            srd.classify_asset("image.png", ("header",)), "header")
 
 
 class TestAiDisclosure(DoctorTestCase):
@@ -1129,6 +1942,82 @@ class TestAiDisclosure(DoctorTestCase):
         code, payload = self.check_json("--require-ai-disclosure")
         self.assertEqual(code, 1)
         self.assert_code(payload, "SRD037")
+
+    def test_bare_no_is_not_a_declaration(self):
+        for text in ("There is no multiplayer. AI art is included.",
+                     "No decision has been made yet.",
+                     "The old engine was not used. AI art is included.",
+                     "Not pre-generated; content is made at runtime."):
+            with self.subTest(text=text):
+                code, payload = self.check_json(
+                    "--ai-disclosure", self.disclosure(text))
+                self.assert_code(payload, "SRD036")
+
+    def test_contradictory_declaration_warns(self):
+        path = self.disclosure(
+            "Pre-generated AI textures are shipped with the game. "
+            "No AI was used at all.")
+        code, payload = self.check_json("--ai-disclosure", path)
+        self.assert_code(payload, "SRD036")
+
+    def test_brief_declaration_warns(self):
+        code, payload = self.check_json(
+            "--ai-disclosure", self.disclosure("Pre-generated."))
+        self.assert_code(payload, "SRD036")
+
+    def test_live_generated_needs_guardrails(self):
+        path = self.disclosure(
+            "Live-generated dialogue is produced while the game runs "
+            "from player prompts.")
+        code, payload = self.check_json("--ai-disclosure", path)
+        self.assert_code(payload, "SRD036")
+        path = self.disclosure(
+            "Live-generated dialogue is produced while the game runs; "
+            "a filter blocks illegal output before display.")
+        code, payload = self.check_json("--ai-disclosure", path)
+        self.assertEqual(code, 0)
+        self.assert_no_code(payload, "SRD036")
+
+    def test_korean_and_variant_declarations(self):
+        for text in ("사전 생성 AI 아트를 사용했고 사람이 검수했습니다.",
+                     "생성형 AI를 사용하지 않았습니다.",
+                     "Pregenerated textures were painted over by hand "
+                     "before shipping.",
+                     "Pre–generated textures were painted over by hand "
+                     "before shipping."):
+            with self.subTest(text=text):
+                code, payload = self.check_json(
+                    "--ai-disclosure", self.disclosure(text))
+                self.assertEqual(code, 0)
+                self.assert_no_code(payload, "SRD036")
+
+    def test_more_placeholders_and_html_comments(self):
+        for text in ("Pre-generated art: TODOS", "XXX",
+                     "<insert description>", "____", "사전 생성: 미정"):
+            with self.subTest(text=text):
+                code, payload = self.check_json(
+                    "--ai-disclosure", self.disclosure(text))
+                self.assert_code(payload, "SRD035")
+        path = self.disclosure(
+            "<!-- TODO remove -->\n"
+            "Pre-generated textures were painted over by hand.")
+        code, payload = self.check_json("--ai-disclosure", path)
+        self.assertEqual(code, 0)
+        self.assert_no_code(payload, "SRD035")
+
+    def test_bom_only_and_utf16_disclosure(self):
+        path = self.root / "ai.md"
+        path.write_bytes(b"\xef\xbb\xbf")
+        code, payload = self.check_json("--ai-disclosure", str(path))
+        self.assert_code(payload, "SRD034")
+        text = "No AI-generated content was used in this game."
+        for encoding in ("utf-16", "utf-16-le", "utf-16-be"):
+            with self.subTest(encoding=encoding):
+                path.write_bytes(text.encode(encoding))
+                code, payload = self.check_json(
+                    "--ai-disclosure", str(path))
+                self.assertEqual(code, 0)
+                self.assert_no_code(payload, "SRD036")
 
 
 class TestConfig(DoctorTestCase):
@@ -1243,6 +2132,86 @@ class TestConfig(DoctorTestCase):
         self.assertEqual(code, 2)
         self.assertIn("not overwriting", err)
 
+    def test_invalid_utf8_config_is_usage_error(self):
+        cfg = self.root / "bad.json"
+        cfg.write_bytes(b'{"fail_on": "error", "x": "\xff"}')
+        code, _, err = self.check("--config", str(cfg))
+        self.assertEqual(code, 2)
+        self.assertIn("not valid UTF-8", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_deeply_nested_config_is_usage_error(self):
+        # Regression: 10,000 nested arrays crashed json.loads with
+        # RecursionError (traceback, exit 1) instead of exit 2.
+        cfg = self.root / "deep.json"
+        cfg.write_text('{"ignore": ' + "[" * 10000 + "]" * 10000 + "}",
+                       encoding="utf-8")
+        code, _, err = self.check("--config", str(cfg))
+        self.assertEqual(code, 2)
+        self.assertIn("nested too deeply", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_empty_cli_paths_are_usage_errors(self):
+        for flag in ("--config", "--assets", "--ai-disclosure",
+                     "--scripts", "--baseline", "--write-baseline",
+                     "--output"):
+            code, _, err = self.check(flag, "")
+            self.assertEqual(code, 2, flag)
+            self.assertIn("must not be empty", err)
+            self.assertIn(flag, err)
+        code, _, err = self.run_cli("check", "")
+        self.assertEqual(code, 2)
+        self.assertIn("must not be empty", err)
+        for flag in ("--config", "--baseline", "--write-baseline",
+                     "--output"):
+            code, _, err = self.run_cli(
+                "check-scripts", str(self.root), flag, "")
+            self.assertEqual(code, 2, flag)
+            self.assertIn(flag, err)
+        code, _, err = self.run_cli("check-scripts", "")
+        self.assertEqual(code, 2)
+        code, _, err = self.run_cli("init-config", "")
+        self.assertEqual(code, 2)
+        self.assertIn("must not be empty", err)
+
+    def test_init_config_refuses_dangling_symlink(self):
+        target = self.root / "cfg.json"
+        missing = self.root / "no-such-target.json"
+        try:
+            target.symlink_to(missing)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks not available")
+        code, _, err = self.run_cli("init-config", str(target))
+        self.assertEqual(code, 2)
+        self.assertIn("not overwriting", err)
+        self.assertFalse(missing.exists())
+
+    def test_no_flags_override_config_booleans(self):
+        blob = b"d" * (srd.MIB + 1)
+        self.write("copy-a.bin", blob)
+        self.write("copy-b.bin", blob)
+        cfg = self.write_config({
+            "duplicates": True,
+            "require_steam_api": True,
+            "require_ai_disclosure": True,
+        })
+        code, payload = self.check_json("--config", cfg)
+        self.assert_code(payload, "SRD016")
+        self.assert_code(payload, "SRD004")
+        self.assert_code(payload, "SRD037")
+        code, payload = self.check_json(
+            "--config", cfg, "--no-duplicates",
+            "--no-require-steam-api", "--no-require-ai-disclosure")
+        self.assertEqual(code, 0, payload)
+        self.assert_no_code(payload, "SRD016")
+        self.assert_no_code(payload, "SRD004")
+        self.assert_no_code(payload, "SRD037")
+        # The positive form still wins over a false config value.
+        cfg = self.write_config({"require_steam_api": False})
+        code, payload = self.check_json(
+            "--config", cfg, "--require-steam-api")
+        self.assert_code(payload, "SRD004")
+
 
 class TestCompletion(DoctorTestCase):
     def test_completion_scripts_cover_commands_and_options(self):
@@ -1257,6 +2226,24 @@ class TestCompletion(DoctorTestCase):
                            "fail-on"):
                 self.assertIn(option, out, (shell, option))
             self.assertIn("steam-release-doctor", out)
+
+    def test_completion_value_and_path_candidates(self):
+        bash = srd.render_completion("bash")
+        self.assertIn("complete -o default", bash)
+        self.assertIn("--help -h --version", bash)
+        self.assertIn('[ "$cmd" = "completion" ]', bash)
+        self.assertIn('[ "$COMP_CWORD" -eq 2 ]', bash)
+        zsh = srd.render_completion("zsh")
+        self.assertIn("compadd -- $formats", zsh)
+        self.assertIn("compadd -- $fail_on", zsh)
+        self.assertIn("_files", zsh)
+        self.assertIn("--help -h --version", zsh)
+        self.assertIn("(( CURRENT == 3 ))", zsh)
+        fish = srd.render_completion("fish")
+        self.assertIn("-s h", fish)
+        self.assertIn("-F", fish)
+        self.assertIn("not __fish_seen_subcommand_from bash zsh fish",
+                      fish)
 
     def test_completion_rejects_unknown_shell(self):
         with self.assertRaises(SystemExit) as caught:
@@ -1491,6 +2478,10 @@ class TestCheckScripts(ScriptTestCase):
             None, "--config", str(cfg), "--fail-on", "never")
         self.assertEqual(code, 0, payload)
         self.assert_code(payload, "SRD141")
+        # --no-scan-content turns the config value back off.
+        code, payload, _ = self.run_scripts(
+            None, "--config", str(cfg), "--no-scan-content")
+        self.assert_no_code(payload, "SRD141")
 
     def test_case_insensitive_keys_and_windows_separators(self):
         self.write_content("data/a.pak")
@@ -1778,6 +2769,176 @@ class TestDepotMappingFindings(ScriptTestCase):
                          {"data/a.pak": "a.pak",
                           "data/sub/b.pak": "sub/b.pak",
                           "data/sub/c.txt": "sub/c.txt"})
+
+
+class TestDepotAuditFixes(ScriptTestCase):
+    """Regressions from the VDF/SteamPipe audit (D1-D8)."""
+
+    def test_conditional_exclusion_does_not_hide_steam_appid(self):
+        self.write_content("steam_appid.txt", b"1000")
+        self.app_script()
+        self.depot_script(extra=(
+            '  "FileExclusion" "steam_appid.txt" [$LINUX]'))
+        code, payload, _ = self.run_scripts()
+        self.assertEqual(code, 1, payload)
+        self.assert_code(payload, "SRD126")
+        self.assert_code(payload, "SRD147")
+
+    def test_conditional_mapping_missing_is_warning_not_error(self):
+        self.app_script()
+        self.depot_script(mappings=[
+            '"FileMapping" { "LocalPath" "*" "DepotPath" "." '
+            '"Recursive" "1" }',
+            '"FileMapping" [$OSX] { "LocalPath" "mac-only.bin" '
+            '"DepotPath" "." }'])
+        code, payload, _ = self.run_scripts()
+        self.assertEqual(code, 0, payload)
+        self.assert_code(payload, "SRD147")
+        missing = [f for f in payload["findings"]
+                   if f["code"] == "SRD119"]
+        self.assertEqual([f["severity"] for f in missing], ["warning"])
+
+    def test_case_only_duplicates_both_counted_and_collide(self):
+        self.write_content("A.txt")
+        self.write_content("a.txt")
+        if len(list(self.content.glob("?.txt"))) < 2:
+            self.skipTest("case-insensitive filesystem")
+        self.clean_pair()
+        code, payload, _ = self.run_scripts()
+        self.assertEqual(payload["summary"]["files"], 4, payload)
+        self.assert_code(payload, "SRD123")
+
+    def test_rooted_and_drive_relative_paths_rejected(self):
+        self.app_script()
+        cases = [
+            ('"FileMapping" { "LocalPath" "\\\\game.exe" '
+             '"DepotPath" "." }', "SRD118"),
+            ('"FileMapping" { "LocalPath" "C:game.exe" '
+             '"DepotPath" "." }', "SRD118"),
+            ('"FileMapping" { "LocalPath" "game.exe" '
+             '"DepotPath" "\\\\evil" }', "SRD122"),
+            ('"FileMapping" { "LocalPath" "game.exe" '
+             '"DepotPath" "C:evil" }', "SRD122"),
+        ]
+        for mapping, expected in cases:
+            with self.subTest(mapping=mapping):
+                self.depot_script(mappings=[mapping])
+                code, payload, _ = self.run_scripts()
+                self.assertEqual(code, 1, payload)
+                self.assert_code(payload, expected)
+
+    def test_folder_exclusion_and_excluded_unmapped(self):
+        self.write_content("data/sub/b.pak")
+        self.write_content("leftover.log")
+        self.app_script()
+        self.depot_script(mappings=[
+            '"FileMapping" { "LocalPath" "game.exe" '
+            '"DepotPath" "." }',
+            '"FileMapping" { "LocalPath" "data.pak" '
+            '"DepotPath" "." }'],
+            exclusions=["data/sub", "leftover.log"])
+        code, payload, _ = self.run_scripts()
+        self.assertEqual(code, 0, payload)
+        self.assert_no_code(payload, "SRD124")
+        self.assert_no_code(payload, "SRD130")
+        # Segment semantics: data/*.pdb does not reach subfolders.
+        self.assertTrue(srd._exclusion_matches("data/*.pdb",
+                                               "data/a.pdb"))
+        self.assertFalse(srd._exclusion_matches("data/*.pdb",
+                                                "data/sub/b.pdb"))
+        self.assertTrue(srd._exclusion_matches("data/**/*.pdb",
+                                                "data/sub/b.pdb"))
+        self.assertTrue(srd._exclusion_matches("*.pdb",
+                                                "data/sub/b.pdb"))
+
+    def test_duplicate_scalar_keys_warned(self):
+        self.app_script()
+        self.depot_script(mappings=[
+            '"FileMapping" { "LocalPath" "*" '
+            '"LocalPath" "missing.bin" "DepotPath" "." '
+            '"DepotPath" "other" "Recursive" "1" '
+            '"Recursive" "0" }'])
+        code, payload, _ = self.run_scripts()
+        duplicates = [f for f in payload["findings"]
+                      if f["code"] == "SRD137"
+                      and "declared" in f["message"]]
+        self.assertEqual(len(duplicates), 3, payload)
+
+    def test_conditional_recursive_variants_are_info(self):
+        self.write_content("data/sub/b.pak")
+        self.app_script()
+        self.depot_script(mappings=[
+            '"FileMapping" { "LocalPath" "*" "DepotPath" "." '
+            '"Recursive" "1" [$WIN32] '
+            '"Recursive" "0" [!$WIN32] }'])
+        code, payload, _ = self.run_scripts()
+        self.assertEqual(code, 0, payload)
+        self.assert_code(payload, "SRD147")
+        self.assert_no_code(payload, "SRD137")
+        self.assert_no_code(payload, "SRD130")
+
+    def test_depot_dest_validity_and_file_folder_conflict(self):
+        self.write_content("docs")
+        self.write_content("readme.txt")
+        self.app_script()
+        self.depot_script(mappings=[
+            '"FileMapping" { "LocalPath" "game.exe" '
+            '"DepotPath" "con" }',
+            '"FileMapping" { "LocalPath" "data.pak" '
+            '"DepotPath" "bad:name" }',
+            '"FileMapping" { "LocalPath" "docs" "DepotPath" "." }',
+            '"FileMapping" { "LocalPath" "readme.txt" '
+            '"DepotPath" "docs" }'])
+        code, payload, _ = self.run_scripts()
+        messages = [f["message"] for f in payload["findings"]
+                    if f["code"] == "SRD123"]
+        self.assertTrue(any("reserved" in m for m in messages),
+                        messages)
+        self.assertTrue(any("forbidden" in m for m in messages),
+                        messages)
+        self.assertTrue(any("both a file and a folder" in m
+                            for m in messages), messages)
+        self.depot_script(mappings=[
+            '"FileMapping" { "LocalPath" "*" "DepotPath" "folder." '
+            '"Recursive" "1" }'])
+        code, payload, _ = self.run_scripts()
+        self.assertTrue(any("trailing" in f["message"]
+                            for f in payload["findings"]
+                            if f["code"] == "SRD123"), payload)
+
+    def test_malformed_file_exclusion_section_warned(self):
+        self.app_script()
+        self.depot_script(extra=(
+            '  "FileExclusion" { "BogusKey" "*.pdb" }'))
+        code, payload, _ = self.run_scripts()
+        self.assert_code(payload, "SRD124")
+        self.assert_code(payload, "SRD137")
+
+    def test_character_class_and_globstar_patterns(self):
+        self.write_content("x1.txt")
+        self.write_content("x2.txt")
+        self.write_content("data/sub/deep.pak")
+        self.app_script()
+        self.depot_script(mappings=[
+            '"FileMapping" { "LocalPath" "x[12].txt" '
+            '"DepotPath" "." }',
+            '"FileMapping" { "LocalPath" "**/*.pak" '
+            '"DepotPath" "." "Recursive" "1" }',
+            '"FileMapping" { "LocalPath" "game.exe" '
+            '"DepotPath" "." }'])
+        code, payload, _ = self.run_scripts()
+        self.assertEqual(code, 0, payload)
+        self.assert_no_code(payload, "SRD119")
+        self.assert_no_code(payload, "SRD130")
+
+    def test_parser_preserves_conditionals(self):
+        root = srd.parse_vdf(
+            '"DepotBuild" { "FileExclusion" "*.log" [$WIN32] '
+            '"FileMapping" [$OSX] { "LocalPath" "*" } }')
+        self.assertEqual(root.first("FileExclusion").conditional,
+                         "[$WIN32]")
+        self.assertEqual(root.first("FileMapping").conditional,
+                         "[$OSX]")
 
 
 class TestInstallScriptAndProperties(ScriptTestCase):
@@ -2087,6 +3248,24 @@ class TestSarifAndBaseline(DoctorTestCase):
             self.assertEqual(
                 driver["rules"][result["ruleIndex"]]["id"],
                 result["ruleId"])
+            location = result["locations"][0]["physicalLocation"]
+            self.assertEqual(
+                location["artifactLocation"]["uriBaseId"], "SRCROOT")
+            self.assertEqual(location["region"],
+                             {"startLine": 1, "startColumn": 1})
+            self.assertTrue(
+                result["partialFingerprints"]["steamReleaseDoctor/v1"])
+        self.assertTrue(
+            run["originalUriBaseIds"]["SRCROOT"]["uri"].endswith("/"))
+
+    def test_sarif_non_ascii_path_uri_encoding(self):
+        self.write("한글 파일.log", "x")
+        code, payload, _ = self.sarif()
+        uris = [r["locations"][0]["physicalLocation"]
+                ["artifactLocation"]["uri"] for r in payload["runs"][0]
+                ["results"]]
+        self.assertIn(
+            "%ED%95%9C%EA%B8%80%20%ED%8C%8C%EC%9D%BC.log", uris)
 
     def test_write_baseline_then_suppress(self):
         self.write("steam_appid.txt", "480")
@@ -2174,6 +3353,10 @@ class TestSarifAndBaseline(DoctorTestCase):
                 '{"findings": [{"code": 1, "path": "x"}]}',
             "wrong-tool.json":
                 '{"tool": "other", "findings": []}',
+            # Regression: deeply nested JSON crashed json.loads
+            # with RecursionError instead of a usage error.
+            "deep.json":
+                '{"findings": ' + "[" * 10000 + "]" * 10000 + "}",
         }
         for name, text in cases.items():
             with self.subTest(name=name):
@@ -2183,6 +3366,7 @@ class TestSarifAndBaseline(DoctorTestCase):
                 code, _out, err = self.check("--baseline", str(path))
                 self.assertEqual(code, 2)
                 self.assertIn("baseline", err)
+                self.assertNotIn("Traceback", err)
 
     def test_write_baseline_bad_target_is_usage_error(self):
         code, _out, err = self.check("--write-baseline", str(self.root))
@@ -2192,17 +3376,39 @@ class TestSarifAndBaseline(DoctorTestCase):
             "--write-baseline", str(self.root / "nope" / "base.json"))
         self.assertEqual(code, 2)
 
-    def test_sarif_counts_suppressed_without_reporting_them(self):
+    def test_write_baseline_broken_symlink_is_usage_error(self):
+        link = self.root / "baseline-link.json"
+        missing = self.root / "missing-target.json"
+        try:
+            link.symlink_to(missing)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks unavailable")
+        code, _out, err = self.check("--write-baseline", str(link))
+        self.assertEqual(code, 2)
+        self.assertIn("not a regular file", err)
+        self.assertFalse(missing.exists())
+
+    def test_sarif_reports_suppressed_with_suppressions(self):
         self.write("steam_appid.txt", "480")
         baseline = self.root / "baseline.json"
         self.check("--write-baseline", str(baseline))
         code, payload, _ = self.sarif("--baseline", str(baseline))
         self.assertEqual(code, 0)
         run = payload["runs"][0]
-        self.assertEqual(run["results"], [])
         self.assertGreater(run["properties"]["suppressed"], 0)
         self.assertEqual(run["properties"]["summary"]["suppressed"],
                          run["properties"]["suppressed"])
+        # Every suppressed finding is present as a result carrying a
+        # SARIF suppressions entry, and its rule is included.
+        self.assertEqual(len(run["results"]),
+                         run["properties"]["suppressed"])
+        rule_ids = [r["id"] for r in run["tool"]["driver"]["rules"]]
+        for result in run["results"]:
+            self.assertIn(result["ruleId"], rule_ids)
+            self.assertEqual(result["suppressions"][0]["kind"],
+                             "external")
+            self.assertEqual(result["suppressions"][0]["status"],
+                             "accepted")
 
 
 class TestScriptsSarifAndBaseline(ScriptTestCase):
@@ -2276,18 +3482,28 @@ class TestHtmlAndOutput(DoctorTestCase):
                             ("col-path", "Path"),
                             ("col-message", "Message"),
                             ("col-hint", "Hint")):
-            self.assertIn('<th class="%s">%s</th>' % (cls, header), out)
+            self.assertIn(
+                '<th scope="col" class="%s">%s</th>' % (cls, header), out)
             self.assertIn('<td class="%s">' % cls, out)
+        self.assertIn("<caption>Findings</caption>", out)
         self.assertIn("SRD038", out)
 
     def test_html_table_column_width_css(self):
         code, out, _ = self.check("--format", "html")
         self.assertEqual(code, 0)
-        # Severity/code/path never wrap letter by letter; they shrink
-        # to their content while message/hint take the remaining width.
+        # Severity/code never wrap letter by letter; they shrink to
+        # their content while message/hint take the remaining width.
+        # Path wraps within a bounded column so a very long path does
+        # not push message/hint far off-screen on mobile.
         self.assertIn(
-            ".col-severity, .col-code, .col-path {\n"
+            ".col-severity, .col-code {\n"
             "  white-space: nowrap; width: 1%; }", out)
+        self.assertIn(
+            ".col-path { max-width: 24rem; "
+            "overflow-wrap: anywhere; }", out)
+        self.assertIn(
+            ".col-path code { overflow-wrap: anywhere; }", out)
+        self.assertNotIn(".col-code, .col-path", out)
         self.assertIn(
             ".col-message, .col-hint {\n"
             "  min-width: 16rem; overflow-wrap: anywhere; }", out)
@@ -2316,6 +3532,7 @@ class TestHtmlAndOutput(DoctorTestCase):
         self.assertIn("<dt>Suppressed</dt>", out)
         # The suppressed SRD001 appears inside the folded section.
         details = out[out.index("<details>"):]
+        self.assertIn("<caption>Suppressed findings</caption>", details)
         self.assertIn("SRD001", details)
         self.assertIn("steam_appid.txt", details)
 
@@ -2393,6 +3610,218 @@ class TestHtmlAndOutput(DoctorTestCase):
         self.assertIn("--output", err)
         self.assertFalse(target.exists())
 
+    def test_output_hardlink_alias_is_usage_error(self):
+        # Regression: path-string comparison missed hardlink
+        # aliases, so the report overwrote the baseline.
+        original = self.root / "baseline.json"
+        original.write_text('{"findings": []}', encoding="utf-8")
+        alias = self.root / "alias.json"
+        try:
+            os.link(original, alias)
+        except (OSError, NotImplementedError):
+            self.skipTest("hardlinks unavailable")
+        for extra in (("--write-baseline", str(original),
+                       "--output", str(alias)),
+                      ("--baseline", str(original),
+                       "--output", str(alias)),
+                      ("--baseline", str(original),
+                       "--output", str(original))):
+            with self.subTest(extra=extra):
+                code, _out, err = self.check(*extra)
+                self.assertEqual(code, 2)
+                self.assertIn("--output", err)
+                self.assertIn("same file", err)
+                self.assertEqual(
+                    original.read_text(encoding="utf-8"),
+                    '{"findings": []}')
+        # Regenerating a baseline in place stays allowed.
+        code, _out, _err = self.check("--baseline", str(original),
+                                      "--write-baseline", str(original))
+        self.assertEqual(code, 0)
+        data = json.loads(original.read_text(encoding="utf-8"))
+        self.assertEqual(data["tool"], "steam-release-doctor")
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "no mkfifo")
+    def test_output_trailing_slash_does_not_bypass_protection(self):
+        # Regression: lexists("fifo/") is False while open()
+        # normalizes, so --output <fifo>/ blocked forever and
+        # --output <link>/ followed the symlink.
+        fifo = self.root / "report.fifo"
+        os.mkfifo(fifo)
+        for suffix in ("/", "/."):
+            with self.subTest(suffix=suffix):
+                code, _out, err = self.check(
+                    "--output", str(fifo) + suffix)
+                self.assertEqual(code, 2)
+                self.assertIn("not a regular file", err)
+                code, _out, err = self.check(
+                    "--write-baseline", str(fifo) + suffix)
+                self.assertEqual(code, 2)
+                self.assertIn("not a regular file", err)
+
+    def test_output_trailing_slash_symlinks_are_usage_errors(self):
+        target = self.root / "target.txt"
+        target.write_text("keep", encoding="utf-8")
+        link = self.root / "link.txt"
+        broken = self.root / "broken.txt"
+        missing = self.root / "missing.txt"
+        try:
+            link.symlink_to(target)
+            broken.symlink_to(missing)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks unavailable")
+        for path in (link, broken):
+            with self.subTest(path=str(path)):
+                code, _out, err = self.check(
+                    "--output", str(path) + "/")
+                self.assertEqual(code, 2)
+                self.assertIn("not a regular file", err)
+                code, _out, err = self.check(
+                    "--write-baseline", str(path) + "/")
+                self.assertEqual(code, 2)
+        self.assertEqual(target.read_text(encoding="utf-8"), "keep")
+        self.assertFalse(missing.exists())
+
+    def test_output_trailing_slash_regular_file_overwrite_noted(self):
+        target = self.root / "report.txt"
+        target.write_text("old", encoding="utf-8")
+        code, _out, err = self.check("--output", str(target) + "/")
+        self.assertEqual(code, 0)
+        self.assertIn("overwrote existing report", err)
+        self.assertIn("Result: PASS",
+                      target.read_text(encoding="utf-8"))
+
+    def test_output_inside_build_is_usage_error(self):
+        # A report inside the build would ship with the game; a
+        # new steam_appid.txt would fail the next run.
+        for name in ("report.txt", "steam_appid.txt", "game.exe"):
+            with self.subTest(name=name):
+                target = self.build / name
+                before = (target.read_bytes()
+                          if target.exists() else None)
+                code, _out, err = self.check(
+                    "--output", str(target))
+                self.assertEqual(code, 2)
+                self.assertIn("inside the build directory", err)
+                after = (target.read_bytes()
+                         if target.exists() else None)
+                self.assertEqual(after, before)
+        nested = self.build / "sub" / "report.txt"
+        code, _out, err = self.check("--output", str(nested))
+        self.assertEqual(code, 2)
+        self.assertFalse(nested.exists())
+        # The baseline must not land in the build either, and a
+        # rejected output writes no baseline as a side effect.
+        baseline = self.root / "baseline.json"
+        code, _out, err = self.check(
+            "--output", str(self.build / "report.txt"),
+            "--write-baseline", str(baseline))
+        self.assertEqual(code, 2)
+        self.assertFalse(baseline.exists())
+        code, _out, err = self.check(
+            "--write-baseline", str(self.build / "baseline.json"))
+        self.assertEqual(code, 2)
+        self.assertFalse((self.build / "baseline.json").exists())
+
+    def test_output_over_input_files_is_usage_error(self):
+        config = self.root / "doctor.json"
+        config.write_text("{}", encoding="utf-8")
+        disclosure = self.root / "ai.md"
+        disclosure.write_text("Pre-Generated: none",
+                              encoding="utf-8")
+        assets = self.root / "assets"
+        assets.mkdir()
+        cases = [
+            (config, ("--config", str(config))),
+            (disclosure, ("--ai-disclosure", str(disclosure))),
+            (assets / "report.txt", ("--assets", str(assets))),
+        ]
+        for target, extra in cases:
+            with self.subTest(target=str(target)):
+                before = (target.read_bytes()
+                          if target.exists() else None)
+                code, _out, err = self.check(
+                    *extra, "--output", str(target))
+                self.assertEqual(code, 2)
+                self.assertIn("--output", err)
+                after = (target.read_bytes()
+                         if target.exists() else None)
+                self.assertEqual(after, before)
+
+    def test_output_preserves_permissions_and_leaves_no_temp(self):
+        target = self.root / "report.txt"
+        target.write_text("old", encoding="utf-8")
+        os.chmod(target, 0o640)
+        code, _out, _err = self.check("--output", str(target))
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            stat.S_IMODE(target.stat().st_mode), 0o640)
+        leftovers = [p.name for p in self.root.iterdir()
+                     if p.name.endswith(".tmp")]
+        self.assertEqual(leftovers, [])
+
+
+class TestInvalidUtf8Filename(DoctorTestCase):
+    """Invalid UTF-8 filename bytes must not break any output."""
+
+    def setUp(self):
+        super().setUp()
+        # 0xff 0xfe is not valid UTF-8; on POSIX it reaches Python
+        # as surrogateescape characters.
+        self.bad_name = os.fsdecode(b"\xff\xfe.pdb")
+        try:
+            self.write(self.bad_name, b"x")
+        except (OSError, UnicodeEncodeError):
+            self.skipTest("filesystem rejects invalid UTF-8 names")
+        if "\udcff" not in self.bad_name:
+            self.skipTest("filename encoding is not surrogateescape")
+
+    def test_all_formats_emit_valid_utf8(self):
+        for fmt in ("text", "json", "github", "sarif", "html"):
+            with self.subTest(format=fmt):
+                code, out, err = self.check("--format", fmt)
+                self.assertEqual(code, 0)  # .pdb is a warning
+                # Must encode as UTF-8 without lone surrogates.
+                out.encode("utf-8")
+                err.encode("utf-8")
+                self.assertNotIn("\udcff", out)
+                if fmt in ("json", "sarif"):
+                    json.loads(out)
+                if fmt == "sarif":
+                    # Replacement character, percent-encoded.
+                    self.assertIn("%EF%BF%BD%EF%BF%BD.pdb", out)
+                else:
+                    self.assertIn("\ufffd\ufffd.pdb", out)
+
+    def test_output_file_all_formats_valid_utf8(self):
+        for fmt in ("text", "json", "github", "sarif", "html"):
+            with self.subTest(format=fmt):
+                target = self.root / ("invalid-report." + fmt)
+                code, out, err = self.check("--format", fmt,
+                                            "--output", str(target))
+                self.assertEqual(code, 0)
+                self.assertEqual(out, "")
+                err.encode("utf-8")
+                text = target.read_bytes().decode("utf-8")
+                self.assertTrue(text.strip())
+                if fmt in ("json", "sarif"):
+                    json.loads(text)
+
+    def test_baseline_round_trip_with_invalid_utf8_name(self):
+        baseline = self.root / "invalid-baseline.json"
+        code, _out, err = self.check("--write-baseline",
+                                     str(baseline))
+        self.assertEqual(code, 0)
+        err.encode("utf-8")
+        # The baseline file itself is valid UTF-8 and still matches
+        # the original (surrogateescape) path on re-read.
+        baseline.read_bytes().decode("utf-8")
+        code, payload = self.check_json("--baseline", str(baseline),
+                                        "--fail-on", "warning")
+        self.assertEqual(code, 0, payload)
+        self.assert_no_code(payload, "SRD009")
+        self.assertGreaterEqual(payload["summary"]["suppressed"], 1)
+
 
 class TestScriptsHtmlAndOutput(ScriptTestCase):
     def test_check_scripts_html(self):
@@ -2428,27 +3857,41 @@ class TestScriptsHtmlAndOutput(ScriptTestCase):
         self.assertEqual(code, 2)
         self.assertIn("report", err)
 
+    def test_check_scripts_output_inside_scripts_is_usage_error(self):
+        # A new app_build*.vdf in the scripts folder would break
+        # the next run; overwriting a script destroys the input.
+        self.clean_pair()
+        for name in ("app_build_999.vdf", "report.txt"):
+            with self.subTest(name=name):
+                target = self.scripts / name
+                code, _out, err = self.run_cli(
+                    "check-scripts", str(self.scripts),
+                    "--output", str(target))
+                self.assertEqual(code, 2)
+                self.assertIn("inside the scripts directory", err)
+                self.assertFalse(target.exists())
+
 
 class TestContractStability(DoctorTestCase):
     """1.x contract: version, rule codes, completion, JSON, exit codes."""
 
     def test_version_is_1_1_0_everywhere(self):
-        self.assertEqual(srd.__version__, "1.2.1")
+        self.assertEqual(srd.__version__, "1.3.0")
         pyproject = (Path(__file__).resolve().parent.parent
                      / "pyproject.toml").read_text(encoding="utf-8")
-        self.assertIn('version = "1.2.1"', pyproject)
+        self.assertIn('version = "1.3.0"', pyproject)
         with self.assertRaises(SystemExit) as ctx:
             with redirect_stdout(io.StringIO()) as out:
                 srd.main(["--version"])
         self.assertEqual(ctx.exception.code, 0)
         self.assertEqual(out.getvalue().strip(),
-                         "steam-release-doctor 1.2.1")
+                         "steam-release-doctor 1.3.0")
 
     def test_rule_codes_complete_and_described(self):
-        expected = ({"SRD%03d" % n for n in range(1, 54)}
-                    | {"SRD%03d" % n for n in range(100, 147)})
+        expected = ({"SRD%03d" % n for n in range(1, 61)}
+                    | {"SRD%03d" % n for n in range(100, 148)})
         self.assertEqual(set(srd.RULE_DESCRIPTIONS), expected)
-        self.assertEqual(len(srd.RULE_DESCRIPTIONS), 100)
+        self.assertEqual(len(srd.RULE_DESCRIPTIONS), 108)
         for code, text in srd.RULE_DESCRIPTIONS.items():
             self.assertTrue(text.strip(), code)
         source = (Path(__file__).resolve().parent.parent
@@ -2465,7 +3908,7 @@ class TestContractStability(DoctorTestCase):
         self.assertEqual(set(subparsers), set(srd.COMPLETION_COMMANDS))
         for name, sub in subparsers.items():
             parser_opts = {s for act in sub._actions
-                           for s in act.option_strings if s != "-h"}
+                           for s in act.option_strings}
             self.assertEqual(parser_opts,
                              set(srd.COMPLETION_OPTIONS[name]), name)
 

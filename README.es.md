@@ -71,11 +71,16 @@ y pasar de vuelta con `--config`. Las claves de configuración son `ignore`,
 configuración se resuelven respecto a la carpeta de ese archivo, y las
 opciones de la línea de comandos tienen prioridad sobre los valores de
 configuración. `check-scripts` también acepta `--config` (se aplican las
-claves `scan_content` y `fail_on`).
+claves `scan_content` y `fail_on`). Las claves booleanas activadas en el
+archivo de configuración también pueden desactivarse desde la línea de
+comandos con `--no-duplicates`, `--no-scan-content`,
+`--no-require-steam-api` y `--no-require-ai-disclosure`.
 
 `completion bash|zsh|fish` imprime un script de autocompletado del shell en
 la salida estándar, por ejemplo
-`source <(steam-release-doctor completion bash)`.
+`source <(steam-release-doctor completion bash)`. Completa comandos,
+opciones (incluido `-h`), valores de `--format` y `--fail-on`, y rutas
+de archivos.
 
 ### Códigos de salida
 
@@ -154,6 +159,16 @@ como información y las capturas duplicadas como advertencia. Los
 archivos WMV/ASF también reciben una comprobación de sus
 especificaciones internas (resolución, relación de aspecto, velocidad
 de fotogramas, bitrate, códecs y frecuencia de muestreo de audio).
+
+Los recursos de la descripción de la tienda en la misma carpeta (nombres
+de archivo con `description`, o archivos en una subcarpeta `description/`)
+también se comprueban (SRD054-SRD060), todo como advertencias: formato no
+compatible (los formatos compatibles son PNG, JPG, GIF, WEBP, MP4 y WEBM),
+ancho de imagen inferior a los 1170 px recomendados o superior a 4096 px,
+una imagen individual de 5 MB o más, una animación de más de 12 segundos,
+capturas de pantalla más GIF de descripción que suman 15 MB o más, y
+archivos no analizables. Si no hay recursos de descripción, estas
+comprobaciones se omiten.
 
 ### Divulgación de IA (`--ai-disclosure`)
 
@@ -307,7 +322,9 @@ python3 steam_release_doctor.py check build/windows \
   los hallazgos aparezcan en la pestaña Security del repositorio.
 - `--format html` emite un único informe HTML autónomo, sin recursos
   externos: un resumen y una tabla de hallazgos, con los hallazgos
-  suprimidos por la línea base en una sección plegada.
+  suprimidos por la línea base en una sección plegada. Las rutas largas se
+  ajustan dentro de la tabla, que incluye alcances de columna y un título
+  para lectores de pantalla.
 - `--output FILE` escribe el informe en `FILE` en cualquier formato de
   salida. Si no se puede escribir el archivo, la herramienta termina con
   código de salida 2.
@@ -339,9 +356,18 @@ La versión 1.0.0 declara una interfaz estable para la serie 1.x:
   menores.
 - Si la severidad de una comprobación existente cambia, el cambio se
   indicará explícitamente en el CHANGELOG.
-- Rangos de códigos de comprobación: carpeta de build SRD001-SRD053,
-  scripts de SteamPipe SRD100-SRD146 (incluido el código de línea base
-  SRD140), 100 códigos de comprobación en total.
+- Rangos de códigos de comprobación: carpeta de build SRD001-SRD060,
+  scripts de SteamPipe SRD100-SRD147 (incluido el código de línea base
+  SRD140), 108 códigos de comprobación en total. Las condiciones de
+  plataforma como `[$WIN32]` no se pueden evaluar localmente, así que
+  las entradas condicionales se informan como SRD147 info y no se
+  tratan como incondicionales.
+- Claves de salida JSON: nivel superior `tool`, `version`, `build_dir`,
+  `summary`, `findings`, `suppressed_findings`; `summary` tiene `files`,
+  `total_bytes`, `errors`, `warnings`, `infos`, `suppressed`; cada
+  finding tiene `code`, `severity`, `path`, `message`, `hint`. En
+  `check-scripts`, el valor de `build_dir` es la ruta de la carpeta de
+  scripts.
 
 ## Limitaciones
 
