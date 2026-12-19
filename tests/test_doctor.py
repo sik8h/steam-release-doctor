@@ -125,6 +125,39 @@ def make_png(width, height, color_type=2, trns=False):
     return out
 
 
+def make_ico(entries):
+    """entries: [(width, height, payload), ...]; a 512px PNG entry
+    is recorded as 256 in the directory, as real tools write it."""
+    header = struct.pack("<HHH", 0, 1, len(entries))
+    offset = 6 + 16 * len(entries)
+    directory = b""
+    payloads = b""
+    for width, height, payload in entries:
+        directory += struct.pack(
+            "<BBBBHHII",
+            0 if width >= 256 else width,
+            0 if height >= 256 else height,
+            0, 0, 1, 32, len(payload), offset)
+        payloads += payload
+        offset += len(payload)
+    return header + directory + payloads
+
+
+def make_ico_dib(width, height):
+    # BITMAPINFOHEADER: height covers XOR image + AND mask.
+    return struct.pack("<IiiHH", 40, width, height * 2, 1, 32) \
+        + b"\x00" * 24 + b"\x00" * 16
+
+
+def make_icns(elements):
+    """elements: [(type_bytes, payload), ...]"""
+    body = b""
+    for elem_type, payload in elements:
+        body += elem_type + struct.pack(">I", len(payload) + 8) \
+            + payload
+    return b"icns" + struct.pack(">I", len(body) + 8) + body
+
+
 def make_jpeg(width, height):
     app0 = b"\xff\xe0" + struct.pack(">H", 16) + b"JFIF\x00" + b"\x00" * 9
     sof = b"\xff\xc0" + struct.pack(">HBHHB", 17, 8, height, width, 3)
@@ -1664,6 +1697,139 @@ class TestAssets(DoctorTestCase):
                     if f["code"] == "SRD032"]
         self.assertEqual(len(warnings), 1, payload)
         self.assertIn("app icon", warnings[0]["message"])
+
+    def test_shortcut_icon_png_sizes(self):
+        self.write_full_set()
+        # Absent icons are not reported (present-only checks).
+        code, payload = self.check_assets()
+        self.assertEqual(code, 0, payload)
+        for size in (256, 512):
+            self.write_asset("shortcut_icon.png",
+                             make_png(size, size))
+            code, payload = self.check_assets()
+            self.assertEqual(payload["summary"]["errors"], 0,
+                             payload)
+            self.assert_no_code(payload, "SRD032")
+        self.write_asset("shortcut_icon.png", make_png(128, 128))
+        code, payload = self.check_assets()
+        self.assertEqual(code, 1)
+        self.assertEqual(self.codes(payload).count("SRD026"), 1,
+                         payload)
+        # Right size, wrong format: shortcut icons are ICO/PNG.
+        (self.assets / "shortcut_icon.png").unlink()
+        self.write_asset("shortcut_icon.jpg",
+                         make_jpeg(256, 256))
+        code, payload = self.check_assets()
+        self.assert_no_code(payload, "SRD026")
+        warnings = [f for f in payload["findings"]
+                    if f["code"] == "SRD032"]
+        self.assertEqual(len(warnings), 1, payload)
+        self.assertIn("shortcut icon", warnings[0]["message"])
+
+    def test_shortcut_icon_ico_entries(self):
+        self.write_full_set()
+        # A generic .ico name still names the slot; smaller
+        # entries may sit alongside the 256 entry.
+        self.write_asset("game.ico", make_ico([
+            (32, 32, make_ico_dib(32, 32)),
+            (256, 256, make_png(256, 256)),
+        ]))
+        code, payload = self.check_assets()
+        self.assertEqual(payload["summary"]["errors"], 0, payload)
+        self.assert_no_code(payload, "SRD032")
+        # A 512 PNG entry (directory records 256) also passes.
+        self.write_asset("game.ico", make_ico([
+            (512, 512, make_png(512, 512)),
+        ]))
+        code, payload = self.check_assets()
+        self.assertEqual(payload["summary"]["errors"], 0, payload)
+        # Only small entries: size error, no format warning.
+        self.write_asset("game.ico", make_ico([
+            (128, 128, make_png(128, 128)),
+        ]))
+        code, payload = self.check_assets()
+        self.assertEqual(code, 1)
+        self.assertEqual(self.codes(payload).count("SRD026"), 1,
+                         payload)
+        self.assert_no_code(payload, "SRD032")
+        # Not an ICO container at all.
+        self.write_asset("game.ico", make_png(256, 256))
+        code, payload = self.check_assets()
+        self.assert_code(payload, "SRD032")
+        self.assert_no_code(payload, "SRD026")
+        # Entry record disagrees with the embedded PNG.
+        self.write_asset("game.ico", make_ico([
+            (256, 256, make_png(128, 128)),
+        ]))
+        code, payload = self.check_assets()
+        self.assert_code(payload, "SRD032")
+        self.assert_code(payload, "SRD026")
+
+    def test_mac_icon_icns_entries(self):
+        self.write_full_set()
+        self.write_asset("game.icns", make_icns([
+            (b"ic07", make_png(128, 128)),
+            (b"ic08", make_png(256, 256)),
+            (b"TOC ", b"\x00" * 8),
+        ]))
+        code, payload = self.check_assets()
+        self.assertEqual(payload["summary"]["errors"], 0, payload)
+        self.assert_no_code(payload, "SRD032")
+        # ic14 stores 512px (@2x of the 256 slot) and passes.
+        self.write_asset("mac_icon.icns", make_icns([
+            (b"ic14", make_png(512, 512)),
+        ]))
+        (self.assets / "game.icns").unlink()
+        code, payload = self.check_assets()
+        self.assertEqual(payload["summary"]["errors"], 0, payload)
+        # Only a 128 entry: size error.
+        self.write_asset("mac_icon.icns", make_icns([
+            (b"ic07", make_png(128, 128)),
+        ]))
+        code, payload = self.check_assets()
+        self.assertEqual(code, 1)
+        self.assertEqual(self.codes(payload).count("SRD026"), 1,
+                         payload)
+        # Element type disagrees with the embedded PNG.
+        self.write_asset("mac_icon.icns", make_icns([
+            (b"ic08", make_png(128, 128)),
+        ]))
+        code, payload = self.check_assets()
+        self.assert_code(payload, "SRD032")
+        self.assert_code(payload, "SRD026")
+        # Truncated container.
+        self.write_asset("mac_icon.icns",
+                         make_icns([(b"ic08",
+                                     make_png(256, 256))])[:20])
+        code, payload = self.check_assets()
+        self.assert_code(payload, "SRD032")
+        self.assert_no_code(payload, "SRD026")
+        # A PNG named as the Mac icon is the wrong format.
+        (self.assets / "mac_icon.icns").unlink()
+        self.write_asset("mac_icon.png", make_png(256, 256))
+        code, payload = self.check_assets()
+        self.assert_code(payload, "SRD032")
+        self.assert_no_code(payload, "SRD026")
+
+    def test_icon_classification_and_preview(self):
+        self.assertEqual(srd.classify_asset("shortcut_icon.png"),
+                         "shortcut_icon")
+        self.assertEqual(srd.classify_asset("mac_icon.icns"),
+                         "mac_icon")
+        self.assertEqual(srd.classify_asset("app_icon.jpg"),
+                         "app_icon")
+        self.write_full_set()
+        self.write_asset("game.ico", make_ico([
+            (256, 256, make_png(256, 256))]))
+        self.write_asset("game.icns", make_icns([
+            (b"ic09", make_png(512, 512))]))
+        code, out, _ = self.check(
+            "--assets", str(self.assets), "--format", "html")
+        self.assertEqual(code, 0)
+        self.assertIn("Shortcut icon (optional)", out)
+        self.assertIn("Mac icon (optional)", out)
+        self.assertIn("256x256 or 512x512 ICO/PNG", out)
+        self.assertIn("256x256 or 512x512 ICNS", out)
 
     def test_artwork_format_and_extension_mismatch(self):
         self.write_full_set()
@@ -4279,11 +4445,41 @@ class TestHtmlAndOutput(DoctorTestCase):
         self.assertIn("asset-small-184", out)
         self.assertIn("184x69", out)
         self.assertIn("120x45", out)
-        self.assertEqual(out.count("--asset-preview:"), 1)
+        # Each embedded image appears once as a CSS variable and
+        # is reused by the contact sheet and the mockups.
+        self.assertEqual(out.count("data:image/"), 9)
+        self.assertIn("Approximate store and library mockups", out)
+        self.assertIn("Approximate preview only", out)
+        for heading in ("Store page top", "Search / list row",
+                        "Home carousel", "Sale card", "Library grid",
+                        "Recently played", "Library detail"):
+            self.assertIn(heading, out)
+        self.assertIn("Library hero: missing", out)
         # Logo over a checkerboard; missing slots are placeholders.
         self.assertIn("asset-checkerboard", out)
         self.assertIn("asset-card-missing", out)
         self.assertIn(">Missing</p>", out)
+        self.assertNotIn("<script", out)
+
+    def test_html_mockup_prefers_ok_representative(self):
+        assets = self._assets_dir()
+        self.write("header_capsule.png", make_png(100, 100),
+                   base=assets)
+        self.write("header_capsule_2.png", make_png(920, 430),
+                   base=assets)
+        self.write("library_hero.png", make_png(3840, 1240),
+                   base=assets)
+        self.write("library_logo.png",
+                   make_png(1280, 400, color_type=6), base=assets)
+        code, out, _ = self.check("--format", "html",
+                                  "--assets", str(assets))
+        mockups = out[out.index("Approximate store"):out.index(
+            'class="asset-grid"')]
+        self.assertIn("header_capsule_2.png", mockups)
+        self.assertNotIn("header_capsule.png", mockups)
+        self.assertIn("mockup-safe-area", mockups)
+        self.assertIn("safe area 860x380", mockups)
+        self.assertIn("mockup-hero-logo", mockups)
         self.assertNotIn("<script", out)
 
     def test_html_no_asset_preview_without_assets(self):
@@ -4677,16 +4873,16 @@ class TestContractStability(DoctorTestCase):
     """1.x contract: version, rule codes, completion, JSON, exit codes."""
 
     def test_version_is_1_1_0_everywhere(self):
-        self.assertEqual(srd.__version__, "1.4.0")
+        self.assertEqual(srd.__version__, "1.5.0")
         pyproject = (Path(__file__).resolve().parent.parent
                      / "pyproject.toml").read_text(encoding="utf-8")
-        self.assertIn('version = "1.4.0"', pyproject)
+        self.assertIn('version = "1.5.0"', pyproject)
         with self.assertRaises(SystemExit) as ctx:
             with redirect_stdout(io.StringIO()) as out:
                 srd.main(["--version"])
         self.assertEqual(ctx.exception.code, 0)
         self.assertEqual(out.getvalue().strip(),
-                         "steam-release-doctor 1.4.0")
+                         "steam-release-doctor 1.5.0")
 
     def test_rule_codes_complete_and_described(self):
         expected = ({"SRD%03d" % n for n in range(1, 64)}

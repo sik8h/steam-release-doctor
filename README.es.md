@@ -344,8 +344,14 @@ python3 steam_release_doctor.py check build/windows \
   muestra también en los tamaños 184×69 y 120×45 que Steam genera, y
   el logo va sobre un tablero de transparencia. Solo se incrustan
   imágenes PNG/JPG, hasta 5 MiB por archivo y 20 MiB en total (máximo
-  10 capturas), con el motivo de cada omisión. El informe contiene por
-  tanto tu arte original; tenlo en cuenta al compartirlo.
+  10 capturas), con el motivo de cada omisión. También muestra siete
+  maquetas aproximadas de tienda y biblioteca con la imagen
+  representativa de cada ranura: parte superior de la página de la
+  tienda, fila de búsqueda/lista, carrusel principal, tarjeta de
+  oferta, cuadrícula de biblioteca, jugado recientemente y detalle de
+  biblioteca (hero con logo superpuesto y guía de zona segura). Son
+  aproximaciones, no la disposición exacta de Steam. El informe
+  contiene por tanto tu arte original; tenlo en cuenta al compartirlo.
 - `--output FILE` escribe el informe en `FILE` en cualquier formato de
   salida. Si no se puede escribir el archivo, la herramienta termina con
   código de salida 2.

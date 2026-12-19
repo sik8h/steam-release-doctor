@@ -316,8 +316,13 @@ python3 steam_release_doctor.py check build/windows \
   Steam's generated 184×69 and 120×45 sizes, and the logo sits on a
   transparency checkerboard. Only PNG/JPG images are embedded, up to
   5 MiB per file and 20 MiB in total (at most 10 screenshots), with
-  omissions explained. The report therefore contains your original
-  artwork; treat it accordingly when sharing.
+  omissions explained. It also shows seven approximate store/library
+  mockups using each slot's representative image: store page top,
+  search/list row, home carousel, sale card, library grid, recently
+  played, and library detail (hero with logo overlay and safe-area
+  guide). These are approximations, not Steam's exact layout. The
+  report therefore contains your original artwork; treat it
+  accordingly when sharing.
 - `--output FILE` writes the report to `FILE` in any output format. If the
   file cannot be written, the tool exits with code 2.
 

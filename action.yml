@@ -31,6 +31,31 @@ inputs:
     required: false
     default: ""
 
+outputs:
+  errors:
+    description: >-
+      Number of active error findings (baseline-suppressed findings are
+      excluded). Empty when the check could not run (exit code 2) or the
+      summary line could not be parsed, for example when extra-args
+      overrides --format. Read it from a later step with if: always() to
+      also get the value when the check fails.
+    value: ${{ steps.check.outputs.errors }}
+  warnings:
+    description: >-
+      Number of active warning findings. Empty under the same conditions
+      as the errors output.
+    value: ${{ steps.check.outputs.warnings }}
+  infos:
+    description: >-
+      Number of active info findings. Empty under the same conditions as
+      the errors output.
+    value: ${{ steps.check.outputs.infos }}
+  suppressed:
+    description: >-
+      Number of findings suppressed by a baseline (0 when no baseline was
+      applied). Empty under the same conditions as the errors output.
+    value: ${{ steps.check.outputs.suppressed }}
+
 runs:
   using: composite
   steps:
@@ -44,6 +69,7 @@ runs:
     # deliberate exception: it is word-split and appended (see its input
     # description).
     - name: Run steam-release-doctor
+      id: check
       shell: bash
       env:
         SRD_BUILD_DIR: ${{ inputs.build-dir }}
@@ -64,4 +90,31 @@ runs:
         # Intentional word splitting for the free-form extra-args input.
         # shellcheck disable=SC2206
         extra=($SRD_EXTRA_ARGS)
-        python "$SRD_SCRIPT" "${args[@]}" "${extra[@]}"
+        # Capture stdout so the final summary line can be parsed into the
+        # step outputs, while still streaming it to the log. The check's
+        # own exit code is preserved and re-raised after the outputs are
+        # written, so a failing check (exit 1) still publishes its counts.
+        output_file="$(mktemp)"
+        trap 'rm -f "$output_file"' EXIT
+        set +e
+        python "$SRD_SCRIPT" "${args[@]}" "${extra[@]}" | tee "$output_file"
+        status=${PIPESTATUS[0]}
+        set -e
+        errors="" warnings="" infos="" suppressed=""
+        summary="$(grep -E '^steam-release-doctor: (PASS|FAIL) \(errors=[0-9]+ warnings=[0-9]+ infos=[0-9]+( suppressed=[0-9]+)?,' "$output_file" | tail -n 1 || true)"
+        if [[ "$summary" =~ errors=([0-9]+)\ warnings=([0-9]+)\ infos=([0-9]+)(\ suppressed=([0-9]+))? ]]; then
+          errors="${BASH_REMATCH[1]}"
+          warnings="${BASH_REMATCH[2]}"
+          infos="${BASH_REMATCH[3]}"
+          # No suppressed token means no baseline was applied.
+          suppressed="${BASH_REMATCH[5]:-0}"
+        fi
+        if [ -n "${GITHUB_OUTPUT:-}" ]; then
+          {
+            echo "errors=$errors"
+            echo "warnings=$warnings"
+            echo "infos=$infos"
+            echo "suppressed=$suppressed"
+          } >> "$GITHUB_OUTPUT"
+        fi
+        exit "$status"

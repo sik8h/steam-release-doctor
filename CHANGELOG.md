@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Added seven approximate store/library mockups to the HTML artwork
+  preview: store page top, search/list row, home carousel, sale card,
+  library grid, recently played, and library detail with the logo
+  overlaid on the hero and a safe-area guide. Each slot's
+  representative image is embedded once and shared between the contact
+  sheet and the mockups.
+
 ## [1.4.0] - 2026-12-19
 
 ### Added

@@ -1,6 +1,11 @@
 # Intro post draft (forum / itch.io — not published)
 
-Title idea: steam-release-doctor 1.3 — a pre-flight check for your Steam build folder, store assets, and SteamPipe scripts
+<!-- Posting note: the store/library mockups below are in the local
+Unreleased section of CHANGELOG.md, not in public 1.4.0. Post this
+draft only after a release that includes them, or remove that
+paragraph first. -->
+
+Title idea: steam-release-doctor 1.4 — a pre-flight check for your Steam build folder, store assets, and SteamPipe scripts
 
 Hi everyone,
 
@@ -19,7 +24,7 @@ python3 steam_release_doctor.py check path/to/build
 python3 steam_release_doctor.py check-scripts path/to/steam-scripts
 ```
 
-It runs 108 checks (stable codes `SRD001`–`SRD060` for builds and
+It runs 111 checks (stable codes `SRD001`–`SRD063` for builds and
 assets, `SRD100`–`SRD147` for SteamPipe scripts) and reports, among
 other things:
 
@@ -30,6 +35,10 @@ other things:
 - Non-system DLLs named in PE import tables (including delay-load
   imports) but missing from the folder, or present only where the
   loader will not look
+- Debug CRT DLLs (`MSVCP*D.dll`, `VCRUNTIME*D.dll`, `ucrtbased.dll`),
+  whether shipped in the folder or only imported, mismatched Unity
+  `<name>.exe` / `<name>_Data` pairs, and 32-bit-only Mach-O
+  binaries, which Steam no longer accepts on macOS
 - Debug symbols, Unity `DoNotShip` folders, logs, crash dumps, source
   and project files, archives, editor folders, and other development
   leftovers
@@ -42,7 +51,10 @@ other things:
 - With `--assets`, store/library artwork sizes (header 920x430, small
   462x174, main 1232x706, vertical 748x896, library capsule 600x900,
   hero 3840x1240, transparent logo, 5+ screenshots at 1920x1080 16:9),
-  including truncated or corrupt images that only look right by name
+  including truncated or corrupt images that only look right by name.
+  Optional artwork is checked when present, without erroring when it
+  is absent: Page Background 1438x810, Bundle Header 707x232, App
+  Icon 184x184 JPG, Event Cover 800x450, and Event Header 1920x622
 - Trailers in the assets folder: container (MP4/MOV/WMV), resolution,
   aspect ratio, frame rate, bitrate, video/audio codecs, and audio
   sample rate, parsed from the file headers — fragmented MP4 and
@@ -59,6 +71,21 @@ other things:
   path, so renaming a secret file into the depot does not hide it.
   Platform-conditional entries (`[$WIN32]` and friends) are reported
   as information instead of being silently applied or ignored
+
+The HTML report doubles as an artwork preview. With `--assets`, it
+shows a contact sheet with one card per artwork slot — the actual
+image embedded, file name, actual and required dimensions, format,
+size, and status — with empty placeholders for missing slots, the
+Small capsule also shown at Steam's generated 184x69 and 120x45
+sizes, and the logo on a transparency checkerboard. On top of that,
+seven approximate store/library mockups show the artwork in context:
+store page top, search/list row, home carousel, sale card, library
+grid, recently played, and library detail with the logo overlaid on
+the hero and a safe-area guide. These are approximations for
+checking legibility and cropping, not a pixel-perfect copy of
+Steam's UI. Only PNG/JPG images are embedded, up to 5 MiB per file
+and 20 MiB in total, so treat the report as containing your original
+artwork.
 
 Output is `text`, `json`, `github` annotations, `sarif` (SARIF 2.1.0,
 with rule metadata, fingerprints, and baseline suppressions for code
@@ -79,8 +106,10 @@ Windows machine; GitHub code scanning upload of its SARIF output has
 not been tried end to end; script checks are local only and have not
 been compared against an actual `steamcmd` upload, so conditional
 tokens and some wildcard semantics follow documented assumptions;
-and Steam's asset sizes can change, so always confirm against the
-official Steamworks documentation before submitting.
+the HTML mockups approximate Steam's layout and cannot guarantee how
+Steam will crop, recompress, or display artwork; and Steam's asset
+sizes can change, so always confirm against the official Steamworks
+documentation before submitting.
 
 Feedback and false-positive reports are welcome — especially from
 Unity, Unreal, and Godot export folders, since each engine leaves

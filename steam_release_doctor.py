@@ -33,7 +33,7 @@ from functools import lru_cache
 from pathlib import Path
 from urllib.parse import quote
 
-__version__ = "1.4.0"
+__version__ = "1.5.0"
 TOOL = "steam-release-doctor"
 
 MIB = 1024 * 1024
@@ -2116,6 +2116,29 @@ OPTIONAL_ASSET_SPECS = {
 }
 ALL_ASSET_SPECS = dict(ASSET_SPECS)
 ALL_ASSET_SPECS.update(OPTIONAL_ASSET_SPECS)
+# Shortcut / Mac icons accept either of two square sizes and use
+# container formats, so they cannot live in the single-size spec
+# tables above. Like the optional artwork they are checked only
+# when present: a missing icon is not reported here.
+ICON_ASSET_SLOTS = ("shortcut_icon", "mac_icon")
+ICON_ASSET_SIZES = ((256, 256), (512, 512))
+ICON_EXTS = {".ico", ".icns"}
+# ICNS element types whose stored pixel size is known. ic13/ic14
+# are the @2x variants of the 128/256 slots, so their stored
+# pixels are 256/512. Masks, TOC and version elements are absent
+# on purpose: they carry no icon image to judge.
+ICNS_ELEMENT_SIZES = {
+    b"icp4": (16, 16),
+    b"icp5": (32, 32),
+    b"ic07": (128, 128),
+    b"ic08": (256, 256),
+    b"ic09": (512, 512),
+    b"ic10": (1024, 1024),
+    b"ic11": (32, 32),
+    b"ic12": (64, 64),
+    b"ic13": (256, 256),
+    b"ic14": (512, 512),
+}
 OLD_ASSET_SIZES = {
     "header": (460, 215),
     "small": (231, 87),
@@ -2131,6 +2154,7 @@ ASSET_PREVIEW_SLOTS = (
     "library_header", "hero", "logo", "screenshot",
     "page_background", "bundle_header", "app_icon",
     "event_cover", "event_header",
+    "shortcut_icon", "mac_icon",
 )
 ASSET_PREVIEW_LABELS = {
     "header": "Header capsule",
@@ -2147,6 +2171,8 @@ ASSET_PREVIEW_LABELS = {
     "app_icon": "App icon (optional)",
     "event_cover": "Event cover (optional)",
     "event_header": "Event header (optional)",
+    "shortcut_icon": "Shortcut icon (optional)",
+    "mac_icon": "Mac icon (optional)",
 }
 # The HTML preview embeds original artwork, so cap both each file
 # and the raw-byte total (base64 adds about a third on top).
@@ -3735,6 +3761,12 @@ def _classify_tokens(tokens):
         return "page_background"
     if "bundleheader" in tokens or ("bundle", "header") in pairs:
         return "bundle_header"
+    if "shortcuticon" in tokens or ("shortcut", "icon") in pairs:
+        return "shortcut_icon"
+    if "macicon" in tokens or ("mac", "icon") in pairs \
+            or ("macos", "icon") in pairs \
+            or ("osx", "icon") in pairs:
+        return "mac_icon"
     if "appicon" in tokens or ("app", "icon") in pairs:
         return "app_icon"
     if "eventcover" in tokens or ("event", "cover") in pairs:
@@ -3782,6 +3814,10 @@ def _asset_preview_required(slot):
         return "1280 wide and/or 720 tall, transparent PNG"
     if slot == "screenshot":
         return "at least 1920x1080, 16:9, at least 5"
+    if slot == "shortcut_icon":
+        return "optional; 256x256 or 512x512 ICO/PNG when present"
+    if slot == "mac_icon":
+        return "optional; 256x256 or 512x512 ICNS when present"
     want_w, want_h = ALL_ASSET_SPECS[slot]
     if slot in OPTIONAL_ASSET_SPECS:
         suffix = ", JPG" if slot == "app_icon" else ""
@@ -3795,13 +3831,15 @@ def _asset_preview_status(slot, info, size, ext):
     problems = []
     # No confirmed 5 MiB limit for the optional slots, so only
     # the required artwork gets the size problem here.
-    if slot not in OPTIONAL_ASSET_SPECS and size > 5 * MIB:
+    if slot not in OPTIONAL_ASSET_SPECS \
+            and slot not in ICON_ASSET_SLOTS and size > 5 * MIB:
         problems.append("over 5 MiB")
     ext_format = {".png": "png", ".jpg": "jpeg",
                   ".jpeg": "jpeg"}.get(ext)
     if slot == "app_icon" and info.format != "jpeg":
         problems.append("not JPG")
     elif slot not in OPTIONAL_ASSET_SPECS \
+            and slot not in ICON_ASSET_SLOTS \
             and info.format not in ("png", "jpeg"):
         problems.append("format %s" % info.format)
     elif ext_format is not None and ext_format != info.format:
@@ -3819,6 +3857,9 @@ def _asset_preview_status(slot, info, size, ext):
                 problems.append("wrong size")
             if not info.has_alpha:
                 problems.append("no transparency")
+    elif slot in ICON_ASSET_SLOTS:
+        if (info.width, info.height) not in ICON_ASSET_SIZES:
+            problems.append("wrong size")
     elif (info.width, info.height) != ALL_ASSET_SPECS[slot]:
         problems.append("wrong size")
     return "; ".join(problems) if problems else "OK"
@@ -3839,10 +3880,287 @@ def _asset_preview_entry(slot, full, rel, size, info=None,
     }
 
 
+@dataclass
+class IconInfo:
+    format: str            # "ico" / "icns" / "png"
+    entries: list          # [(width, height), ...] valid entries
+    problems: list         # structural problems in single entries
+
+
+def _png_entry_size(data):
+    """(width, height) from an embedded PNG's IHDR, or None."""
+    if len(data) < 33 or data[:8] != b"\x89PNG\r\n\x1a\n" \
+            or data[12:16] != b"IHDR":
+        return None
+    width, height = struct.unpack_from(">II", data, 16)
+    if width <= 0 or height <= 0:
+        return None
+    return width, height
+
+
+def _read_range(fh, offset, length):
+    fh.seek(offset)
+    return fh.read(length)
+
+
+def _ico_info(path, size):
+    """Parse an ICO container; IconInfo or None if the container
+    itself is unreadable. Entry-level damage is reported in
+    IconInfo.problems so one bad entry cannot hide a good one."""
+    if not _is_regular_file(path) or size < 6:
+        return None
+    try:
+        with open(path, "rb") as fh:
+            header = fh.read(6)
+            if len(header) < 6:
+                return None
+            reserved, kind, count = struct.unpack("<HHH", header)
+            # kind 1 is ICO; kind 2 is a cursor (.cur), which
+            # Steam does not accept as a shortcut icon.
+            if reserved != 0 or kind != 1 or count == 0:
+                return None
+            directory_end = 6 + 16 * count
+            if directory_end > size:
+                return None
+            directory = _read_range(fh, 6, 16 * count)
+            if len(directory) < 16 * count:
+                return None
+            entries = []
+            problems = []
+            for index in range(count):
+                entry = directory[index * 16:(index + 1) * 16]
+                # A zero width/height byte means 256: the byte
+                # cannot express 256 (or 512) directly.
+                want = (entry[0] or 256, entry[1] or 256)
+                bytes_in_res, offset = struct.unpack_from(
+                    "<II", entry, 8)
+                if bytes_in_res == 0 or offset < directory_end \
+                        or offset + bytes_in_res > size:
+                    problems.append(
+                        "entry %d points outside the file"
+                        % (index + 1))
+                    continue
+                head = _read_range(
+                    fh, offset, min(bytes_in_res, 40))
+                png_size = _png_entry_size(head)
+                if png_size is not None:
+                    # A 512px PNG entry is recorded as 256 in
+                    # the directory (the byte cannot hold 512);
+                    # accept that one mismatch, reject others.
+                    if png_size != want and not (
+                            png_size == (512, 512)
+                            and want == (256, 256)):
+                        problems.append(
+                            "entry %d is %dx%d but its directory "
+                            "record says %dx%d"
+                            % ((index + 1,) + png_size + want))
+                        continue
+                    # The embedded PNG must end inside its slot.
+                    tail = _read_range(
+                        fh, offset + bytes_in_res - 12, 12) \
+                        if bytes_in_res >= 12 else b""
+                    if tail[4:8] != b"IEND":
+                        problems.append(
+                            "entry %d PNG is truncated"
+                            % (index + 1))
+                        continue
+                    entries.append(png_size)
+                    continue
+                if head[:8] == b"\x89PNG\r\n\x1a\n":
+                    problems.append(
+                        "entry %d PNG header is unreadable"
+                        % (index + 1))
+                    continue
+                # DIB entry: BITMAPINFOHEADER whose height covers
+                # the XOR image plus the AND mask, hence /2.
+                if len(head) < 40:
+                    problems.append(
+                        "entry %d is neither PNG nor DIB"
+                        % (index + 1))
+                    continue
+                dib_size, dib_w, dib_h = struct.unpack_from(
+                    "<Iii", head, 0)
+                if dib_size < 40 or dib_w <= 0 or dib_h <= 0 \
+                        or dib_h % 2:
+                    problems.append(
+                        "entry %d DIB header is unreadable"
+                        % (index + 1))
+                    continue
+                dib = (dib_w, dib_h // 2)
+                if dib != want:
+                    problems.append(
+                        "entry %d is %dx%d but its directory "
+                        "record says %dx%d"
+                        % ((index + 1,) + dib + want))
+                    continue
+                entries.append(dib)
+    except (OSError, struct.error):
+        return None
+    return IconInfo("ico", entries, problems)
+
+
+def _icns_info(path, size):
+    """Parse an ICNS container; IconInfo or None if the container
+    itself is unreadable (see _ico_info for problems)."""
+    if not _is_regular_file(path) or size < 8:
+        return None
+    try:
+        with open(path, "rb") as fh:
+            header = fh.read(8)
+            if len(header) < 8 or header[:4] != b"icns":
+                return None
+            (total,) = struct.unpack_from(">I", header, 4)
+            if total < 8 or total > size:
+                return None
+            entries = []
+            problems = []
+            offset = 8
+            while offset + 8 <= total:
+                element = _read_range(fh, offset, 8)
+                if len(element) < 8:
+                    return None
+                elem_type = element[:4]
+                (length,) = struct.unpack_from(">I", element, 4)
+                if length < 8 or offset + length > total:
+                    return None
+                want = ICNS_ELEMENT_SIZES.get(elem_type)
+                if want is not None:
+                    payload = _read_range(
+                        fh, offset + 8,
+                        min(length - 8, 40))
+                    png_size = _png_entry_size(payload)
+                    if png_size is None:
+                        problems.append(
+                            "%s element is not a readable PNG"
+                            % elem_type.decode("ascii", "replace"))
+                    elif png_size != want:
+                        problems.append(
+                            "%s element is %dx%d, expected %dx%d"
+                            % ((elem_type.decode(
+                                "ascii", "replace"),)
+                               + png_size + want))
+                    else:
+                        tail = _read_range(
+                            fh, offset + length - 12, 12) \
+                            if length - 8 >= 12 else b""
+                        if tail[4:8] != b"IEND":
+                            problems.append(
+                                "%s element PNG is truncated"
+                                % elem_type.decode(
+                                    "ascii", "replace"))
+                        else:
+                            entries.append(png_size)
+                offset += length
+            if offset != total:
+                return None
+    except (OSError, struct.error):
+        return None
+    return IconInfo("icns", entries, problems)
+
+
+def _check_icon_asset(report, slot, full, rel, ext, size):
+    """Check one shortcut/Mac icon (present-only). Size problems
+    reuse SRD026 and format/corruption problems SRD032, matching
+    the other artwork slots."""
+    label = "shortcut icon" if slot == "shortcut_icon" \
+        else "Mac icon"
+    if slot == "shortcut_icon" and ext == ".png":
+        info = image_info(full)
+        if info is None:
+            report.add("SRD032", "warning", rel,
+                       "cannot read shortcut icon PNG (corrupt, "
+                       "truncated or unsupported format)",
+                       "Re-export the shortcut icon as a 256x256 "
+                       "or 512x512 PNG, or as an ICO.")
+            report.asset_preview.append(_asset_preview_entry(
+                slot, full, rel, size,
+                status="corrupt or unreadable", embed=False))
+            return
+        if info.format != "png":
+            report.add("SRD032", "warning", rel,
+                       "shortcut icon format is %s; Steam shortcut "
+                       "icons must be ICO or PNG" % info.format,
+                       "Re-export the shortcut icon as ICO or PNG.")
+            status = "format %s" % info.format
+        elif (info.width, info.height) not in ICON_ASSET_SIZES:
+            report.add("SRD026", "error", rel,
+                       "shortcut icon is %dx%d, must be 256x256 "
+                       "or 512x512" % (info.width, info.height),
+                       "Resize the shortcut icon to 256x256 or "
+                       "512x512.")
+            status = "wrong size"
+        else:
+            status = "OK"
+        report.asset_preview.append(_asset_preview_entry(
+            slot, full, rel, size, info=info, status=status,
+            embed=info.format == "png"))
+        return
+    want_ext = ".ico" if slot == "shortcut_icon" else ".icns"
+    if ext != want_ext:
+        report.add("SRD032", "warning", rel,
+                   "%s format %s is not checked; Steam %ss must "
+                   "be %s%s" % (label, ext or "(no extension)",
+                                label, want_ext[1:].upper(),
+                                " or PNG"
+                                if slot == "shortcut_icon" else ""),
+                   "Re-export the %s as %s%s."
+                   % (label, want_ext[1:].upper(),
+                      " or PNG" if slot == "shortcut_icon"
+                      else ""))
+        report.asset_preview.append(_asset_preview_entry(
+            slot, full, rel, size,
+            status="unsupported format %s" % ext, embed=False))
+        return
+    icon = _ico_info(full, size) if slot == "shortcut_icon" \
+        else _icns_info(full, size)
+    if icon is None:
+        report.add("SRD032", "warning", rel,
+                   "cannot read %s %s (corrupt or not a real %s "
+                   "file)" % (label, want_ext[1:].upper(),
+                              want_ext[1:].upper()),
+                   "Re-export the %s and check the file opens "
+                   "in an icon viewer." % label)
+        report.asset_preview.append(_asset_preview_entry(
+            slot, full, rel, size,
+            status="corrupt or unreadable", embed=False))
+        return
+    for problem in icon.problems:
+        report.add("SRD032", "warning", rel,
+                   "%s %s" % (label, problem),
+                   "Re-export the %s; every entry should be a "
+                   "complete image matching its record." % label)
+    largest = max(icon.entries, key=lambda wh: wh[0] * wh[1]) \
+        if icon.entries else None
+    if not any(entry in ICON_ASSET_SIZES
+               for entry in icon.entries):
+        have = ", ".join("%dx%d" % entry
+                         for entry in icon.entries) \
+            or "no readable entries"
+        report.add("SRD026", "error", rel,
+                   "%s has no 256x256 or 512x512 entry (found: "
+                   "%s)" % (label, have),
+                   "Add a 256x256 or 512x512 entry to the %s; "
+                   "smaller entries may stay alongside it."
+                   % label)
+        status = "wrong size"
+    elif icon.problems:
+        status = "damaged entries"
+    else:
+        status = "OK"
+    preview_info = ImageInfo(
+        icon.format,
+        largest[0] if largest else 0,
+        largest[1] if largest else 0)
+    report.asset_preview.append(_asset_preview_entry(
+        slot, full, rel, size, info=preview_info, status=status,
+        embed=False))
+
+
 def scan_assets(assets_dir, report):
     root = Path(assets_dir)
     found = {slot: [] for slot in
-             list(ALL_ASSET_SPECS) + ["logo", "screenshot"]}
+             list(ALL_ASSET_SPECS) + ["logo", "screenshot"]
+             + list(ICON_ASSET_SLOTS)}
     trailers = []
     screenshot_hashes = {}
     screenshot_bytes = 0
@@ -3886,8 +4204,10 @@ def scan_assets(assets_dir, report):
             rel = full.relative_to(root).as_posix()
             if os.path.islink(full):
                 ext = os.path.splitext(filename.lower())[1]
-                if ext in IMAGE_EXTS or classify_asset(
-                        filename, Path(rel).parts[:-1]) is not None:
+                if ext in IMAGE_EXTS or ext in ICON_EXTS \
+                        or classify_asset(
+                            filename,
+                            Path(rel).parts[:-1]) is not None:
                     report.add(
                         "SRD031", "info", rel,
                         "symbolic link is not followed, so this "
@@ -3897,6 +4217,10 @@ def scan_assets(assets_dir, report):
                         "instead of linking to it.")
                     slot = classify_asset(
                         filename, Path(rel).parts[:-1])
+                    if slot is None and ext == ".ico":
+                        slot = "shortcut_icon"
+                    elif slot is None and ext == ".icns":
+                        slot = "mac_icon"
                     if slot is not None:
                         report.asset_preview.append(
                             _asset_preview_entry(
@@ -3931,6 +4255,20 @@ def scan_assets(assets_dir, report):
                 description_found = True
                 description_gif_bytes += _check_description_asset(
                     report, full, rel, ext, file_stat.st_size)
+                continue
+            # Shortcut/Mac icons: an .ico/.icns extension names
+            # the slot by itself (game.ico, game.icns); PNG and
+            # wrong-format icons are recognised by name instead.
+            # Present-only: absent icons are never reported.
+            icon_slot = classify_asset(filename, parent_parts)
+            if icon_slot not in ICON_ASSET_SLOTS:
+                icon_slot = {".ico": "shortcut_icon",
+                             ".icns": "mac_icon"}.get(ext)
+            if icon_slot is not None:
+                found[icon_slot].append(rel)
+                _check_icon_asset(
+                    report, icon_slot, full, rel, ext,
+                    file_stat.st_size)
                 continue
             # Images named after the trailer (trailer_thumbnail.jpg)
             # and documents about it (trailer_notes.txt) are not
@@ -3972,7 +4310,8 @@ def scan_assets(assets_dir, report):
                            "main, vertical, library_capsule, "
                            "library_header, hero, logo, screenshot, "
                            "page_background, bundle_header, app_icon, "
-                           "event_cover, event_header) so "
+                           "event_cover, event_header, shortcut_icon, "
+                           "mac_icon) so "
                            "it can be checked.")
                 continue
             if slot not in OPTIONAL_ASSET_SPECS and size > 5 * MIB:
@@ -6572,19 +6911,28 @@ def _asset_preview_data_uri(entry, budget):
     return uri, None, len(data)
 
 
-def _asset_preview_frame(slot, entry, data_uri, omitted):
-    label = ASSET_PREVIEW_LABELS[slot]
-    rel = entry["rel"] if entry else ""
-    alt = "%s preview: %s" % (label, rel) if rel else label
+def _asset_preview_ratio(slot):
     if slot == "logo":
         want_w, want_h = 1280, 720
     elif slot == "screenshot":
         want_w, want_h = 1920, 1080
+    elif slot in ICON_ASSET_SLOTS:
+        want_w, want_h = 256, 256
     else:
         want_w, want_h = ALL_ASSET_SPECS[slot]
+    return want_w, want_h
+
+
+def _asset_preview_frame(slot, entry, var, omitted):
+    """Contact-sheet frame; var names a CSS variable holding the
+    single embedded copy of the image (shared with the mockups)."""
+    label = ASSET_PREVIEW_LABELS[slot]
+    rel = entry["rel"] if entry else ""
+    alt = "%s preview: %s" % (label, rel) if rel else label
+    want_w, want_h = _asset_preview_ratio(slot)
     ratio = "aspect-ratio: %d / %d;" % (want_w, want_h)
     checker = " asset-checkerboard" if slot == "logo" else ""
-    if data_uri is None:
+    if var is None:
         text = omitted or "missing"
         return ('<div class="asset-frame asset-missing%s" style="%s">'
                 "<span>%s</span></div>"
@@ -6594,31 +6942,141 @@ def _asset_preview_frame(slot, entry, data_uri, omitted):
         # Steam's auto-generated 184x69 and 120x45 sizes so logo
         # legibility at list size can be judged.
         return (
-            '<div class="asset-small-sizes" style="--asset-preview:'
-            "url(%s)\">" 
-            '<div class="asset-frame" style="%s" role="img" '
+            '<div class="asset-small-sizes">'
+            '<div class="asset-frame asset-bg" style="%s'
+            'background-image:var(%s)" role="img" '
             'aria-label="%s"></div>'
             '<div class="asset-small-row">'
-            '<div class="asset-small-184" role="img" '
-            'aria-label="%s at 184x69"></div>'
+            '<div class="asset-small-184" style="background-image:'
+            'var(%s)" role="img" aria-label="%s at 184x69"></div>'
             '<span>184x69</span></div>'
             '<div class="asset-small-row">'
-            '<div class="asset-small-120" role="img" '
-            'aria-label="%s at 120x45"></div>'
+            '<div class="asset-small-120" style="background-image:'
+            'var(%s)" role="img" aria-label="%s at 120x45"></div>'
             "<span>120x45</span></div></div>"
-            % (html.escape(data_uri, quote=True), ratio,
-               html.escape(alt, quote=True),
-               html.escape(alt, quote=True),
+            % (ratio, var, html.escape(alt, quote=True), var,
+               html.escape(alt, quote=True), var,
                html.escape(alt, quote=True)))
-    return ('<div class="asset-frame%s" style="%s">'
-            '<img src="%s" alt="%s" loading="lazy" '
-            'decoding="async"></div>'
-            % (checker, ratio, html.escape(data_uri, quote=True),
+    return ('<div class="asset-frame asset-bg%s" style="%s'
+            'background-image:var(%s)" role="img" '
+            'aria-label="%s"></div>'
+            % (checker, ratio, var, html.escape(alt, quote=True)))
+
+
+def _mockup_image(slot, rep, extra_class=""):
+    """One mockup surface for a slot's representative artwork."""
+    label = ASSET_PREVIEW_LABELS[slot]
+    want_w, want_h = _asset_preview_ratio(slot)
+    ratio = "aspect-ratio: %d / %d;" % (want_w, want_h)
+    if rep is None:
+        return ('<div class="mockup-img mockup-missing %s" '
+                'style="%s"><span>%s: missing</span></div>'
+                % (extra_class, ratio, html.escape(label)))
+    entry, var, omitted = rep
+    if var is None:
+        return ('<div class="mockup-img mockup-missing %s" '
+                'style="%s"><span>%s: %s</span></div>'
+                % (extra_class, ratio, html.escape(label),
+                   html.escape(omitted or entry.get("status")
+                               or "not embedded")))
+    alt = "%s preview: %s" % (label, entry.get("rel") or "")
+    checker = " asset-checkerboard" if slot == "logo" else ""
+    return ('<div class="mockup-img asset-bg%s %s" style="%s'
+            'background-image:var(%s)" role="img" '
+            'aria-label="%s"></div>'
+            % (checker, extra_class, ratio, var,
                html.escape(alt, quote=True)))
+
+
+def _html_asset_mockups(representatives, screenshots):
+    """Approximate store/library surfaces (2A mockups).
+
+    Layouts are approximations for judging artwork legibility,
+    not a copy of Steam's interface; no Steam UI assets are used.
+    """
+    rep = representatives.get
+    thumbs = "".join(
+        _mockup_image("screenshot", item, "mockup-thumb")
+        for item in screenshots[:5])
+    if not thumbs:
+        thumbs = _mockup_image("screenshot", None, "mockup-thumb")
+    hero = rep("hero")
+    logo = rep("logo")
+    if hero is not None and hero[1] is not None:
+        logo_overlay = ""
+        if logo is not None and logo[1] is not None:
+            logo_overlay = (
+                '<div class="mockup-hero-logo asset-bg" '
+                'style="background-image:var(%s)" role="img" '
+                'aria-label="Library logo over hero"></div>'
+                % logo[1])
+        elif logo is not None:
+            logo_overlay = ('<div class="mockup-hero-logo '
+                            'mockup-missing"><span>Logo: %s'
+                            "</span></div>"
+                            % html.escape(logo[2] or "not embedded"))
+        else:
+            logo_overlay = ('<div class="mockup-hero-logo '
+                            'mockup-missing"><span>Logo: missing'
+                            "</span></div>")
+        hero_block = (
+            '<div class="mockup-hero asset-bg" '
+            'style="background-image:var(%s)" role="img" '
+            'aria-label="Library hero preview">'
+            '<div class="mockup-safe-area"><span>safe area '
+            "860x380</span></div>%s</div>" % (hero[1], logo_overlay))
+    else:
+        hero_block = _mockup_image("hero", hero, "mockup-hero")
+    library_cards = "".join(
+        '<div class="mockup-library-card">%s'
+        '<div class="mockup-line"></div></div>'
+        % _mockup_image("library_capsule", rep("library_capsule"))
+        for _ in range(3))
+    return (
+        '<div class="mockups"><h3>Approximate store and library '
+        "mockups</h3>"
+        '<p class="asset-note">Approximate preview only: these '
+        "surfaces approximate where the artwork appears so "
+        "legibility can be judged; they are not a copy of "
+        "Steam's interface and exact sizes, cropping and spacing "
+        "on Steam may differ.</p>"
+        '<div class="mockup-grid">'
+        '<article class="mockup"><h4>Store page top</h4>'
+        '<div class="mockup-store-top">%s<div>%s'
+        '<div class="mockup-thumbs">%s</div></div></div></article>'
+        '<article class="mockup"><h4>Search / list row</h4>'
+        '<div class="mockup-list-row">%s<div class="mockup-lines">'
+        '<div class="mockup-line mockup-line-wide"></div>'
+        '<div class="mockup-line"></div></div></div>'
+        '<div class="mockup-list-row">%s<div class="mockup-lines">'
+        '<div class="mockup-line mockup-line-wide"></div>'
+        '<div class="mockup-line"></div></div></div></article>'
+        '<article class="mockup"><h4>Home carousel</h4>%s</article>'
+        '<article class="mockup"><h4>Sale card</h4>'
+        '<div class="mockup-sale">%s</div></article>'
+        '<article class="mockup"><h4>Library grid</h4>'
+        '<div class="mockup-library-grid">%s</div></article>'
+        '<article class="mockup"><h4>Recently played</h4>%s</article>'
+        '<article class="mockup mockup-wide"><h4>Library detail '
+        "(hero + logo)</h4>%s</article>"
+        "</div></div>"
+        % (
+            _mockup_image("header", rep("header")),
+            _mockup_image("screenshot",
+                          screenshots[0] if screenshots else None),
+            thumbs,
+            _mockup_image("small", rep("small"), "mockup-small-184"),
+            _mockup_image("small", rep("small"), "mockup-small-120"),
+            _mockup_image("main", rep("main")),
+            _mockup_image("vertical", rep("vertical")),
+            library_cards,
+            _mockup_image("library_header", rep("library_header")),
+            hero_block,
+        ))
 
 
 def _html_asset_preview(report):
-    """Artwork contact sheet, or "" when no assets were scanned."""
+    """Artwork contact sheet plus mockups, or "" if not scanned."""
     inventory = report.asset_preview
     if inventory is None:
         return ""
@@ -6626,7 +7084,45 @@ def _html_asset_preview(report):
     for entry in inventory:
         if entry.get("slot") in by_slot:
             by_slot[entry["slot"]].append(entry)
+    # Embed each shown candidate once, in slot order, under the
+    # existing caps; the contact sheet and every mockup surface
+    # then reference that single copy through a CSS variable.
     budget = ASSET_PREVIEW_MAX_TOTAL_BYTES
+    embedded = {}  # id(entry) -> (var or None, omitted reason)
+    variables = []
+    for slot in ASSET_PREVIEW_SLOTS:
+        entries = by_slot[slot]
+        shown = (entries[:ASSET_PREVIEW_MAX_SCREENSHOTS]
+                 if slot == "screenshot" else entries)
+        for entry in shown:
+            data_uri, omitted, used = _asset_preview_data_uri(
+                entry, budget)
+            budget -= used
+            var = None
+            if data_uri is not None:
+                var = "--asset-img-%d" % len(variables)
+                variables.append('%s:url("%s")' % (var, data_uri))
+            embedded[id(entry)] = (var, omitted)
+
+    def representative(slot):
+        entries = by_slot[slot]
+        if not entries:
+            return None
+        def rank(entry):
+            var = embedded.get(id(entry), (None, None))[0]
+            return (0 if entry.get("status") == "OK" and var else
+                    1 if var else
+                    2 if entry.get("status") == "OK" else 3)
+        best = min(entries, key=rank)
+        var, omitted = embedded.get(id(best), (None, "not shown"))
+        return best, var, omitted
+
+    representatives = {slot: representative(slot)
+                       for slot in ASSET_PREVIEW_SLOTS}
+    screenshot_reps = []
+    for entry in by_slot["screenshot"][:5]:
+        var, omitted = embedded.get(id(entry), (None, "not shown"))
+        screenshot_reps.append((entry, var, omitted))
     cards = []
     for slot in ASSET_PREVIEW_SLOTS:
         label = ASSET_PREVIEW_LABELS[slot]
@@ -6637,7 +7133,8 @@ def _html_asset_preview(report):
         else:
             shown, hidden = entries, 0
         if not shown:
-            if slot in OPTIONAL_ASSET_SPECS:
+            if slot in OPTIONAL_ASSET_SPECS \
+                    or slot in ICON_ASSET_SLOTS:
                 continue  # optional: no missing card
             cards.append(
                 '<article class="asset-card asset-card-missing">'
@@ -6649,9 +7146,7 @@ def _html_asset_preview(report):
                    html.escape(_asset_preview_required(slot))))
             continue
         for entry in shown:
-            data_uri, omitted, used = _asset_preview_data_uri(
-                entry, budget)
-            budget -= used
+            var, omitted = embedded[id(entry)]
             status = entry.get("status") or "OK"
             status_class = ("asset-status-ok" if status == "OK"
                             else "asset-status-bad")
@@ -6665,7 +7160,7 @@ def _html_asset_preview(report):
                 actual, entry.get("format") or "unknown format",
                 size_text, _asset_preview_required(slot))
             omitted_note = ""
-            if data_uri is None and omitted:
+            if var is None and omitted:
                 omitted_note = (
                     '<p class="asset-omitted">Preview omitted: %s</p>'
                     % html.escape(omitted))
@@ -6675,8 +7170,7 @@ def _html_asset_preview(report):
                 '<p class="asset-status %s">%s</p>'
                 '<p class="asset-meta">%s</p>%s</article>'
                 % (html.escape(label),
-                   _asset_preview_frame(slot, entry, data_uri,
-                                        omitted),
+                   _asset_preview_frame(slot, entry, var, omitted),
                    html.escape(entry.get("rel") or "-"),
                    status_class, html.escape(status),
                    html.escape(meta), omitted_note))
@@ -6686,17 +7180,22 @@ def _html_asset_preview(report):
                 '<p class="asset-meta">%d more screenshot(s) not '
                 "shown in the preview.</p></article>"
                 % (html.escape(label), hidden))
+    style = (' style="%s"' % html.escape(";".join(variables),
+                                         quote=True)
+             if variables else "")
     return (
-        '<section class="asset-preview"><h2>Artwork preview</h2>'
+        '<section class="asset-preview"%s><h2>Artwork preview</h2>'
         '<p class="asset-note">Contact sheet of the scanned '
         "artwork at the required aspect ratios. The preview "
         "embeds the original PNG/JPG files (up to %.0f MiB each, "
         "%.0f MiB total), so treat this report like the artwork "
         "itself when sharing it.</p>"
+        "%s"
         '<div class="asset-grid">%s</div></section>'
-        % (ASSET_PREVIEW_MAX_FILE_BYTES / MIB,
-           ASSET_PREVIEW_MAX_TOTAL_BYTES / MIB, "".join(cards)))
-
+        % (style, ASSET_PREVIEW_MAX_FILE_BYTES / MIB,
+           ASSET_PREVIEW_MAX_TOTAL_BYTES / MIB,
+           _html_asset_mockups(representatives, screenshot_reps),
+           "".join(cards)))
 
 def render_html(report, fail_on):
     """Standalone HTML report; no external resources.
@@ -6791,15 +7290,12 @@ details { margin-top: 1.5rem; }
     linear-gradient(-45deg, transparent 75%%, #cccccc 75%%);
   background-size: 16px 16px;
   background-position: 0 0, 0 8px, 8px -8px, -8px 0; }
-.asset-small-sizes .asset-frame {
-  background-image: var(--asset-preview);
-  background-size: contain; background-repeat: no-repeat;
+.asset-bg { background-size: contain; background-repeat: no-repeat;
   background-position: center; }
 .asset-small-row { display: flex; align-items: center;
   gap: 0.5rem; margin-top: 0.5rem; color: #555555;
   font-size: 0.85rem; }
 .asset-small-184, .asset-small-120 {
-  background-image: var(--asset-preview);
   background-size: contain; background-repeat: no-repeat;
   background-position: center; border: 1px solid #cccccc;
   flex: none; }
@@ -6811,6 +7307,55 @@ details { margin-top: 1.5rem; }
 .asset-status-bad { color: #b3261e; }
 .asset-meta, .asset-omitted { color: #555555; margin: 0.25rem 0;
   overflow-wrap: anywhere; }
+.mockups { margin: 1rem 0 1.5rem; }
+.mockup-grid { display: grid; gap: 1rem;
+  grid-template-columns: repeat(auto-fill, minmax(18rem, 1fr)); }
+.mockup { border: 1px solid #cccccc; border-radius: 0.5rem;
+  padding: 0.75rem; min-width: 0; overflow: hidden; }
+.mockup h4 { margin: 0 0 0.5rem; font-size: 0.95rem; }
+.mockup-wide { grid-column: 1 / -1; }
+.mockup-img { border: 1px solid #cccccc; background-color: #f0f0f0;
+  width: 100%%; box-sizing: border-box; }
+.mockup-missing { display: flex; align-items: center;
+  justify-content: center; color: #555555; text-align: center;
+  border-style: dashed; padding: 0.5rem; }
+.mockup-store-top { display: grid; gap: 0.5rem;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.6fr); }
+.mockup-thumbs { display: grid; gap: 0.25rem; margin-top: 0.25rem;
+  grid-template-columns: repeat(5, minmax(0, 1fr)); }
+.mockup-list-row { display: flex; align-items: center; gap: 0.75rem;
+  padding: 0.35rem 0; border-bottom: 1px solid #cccccc; }
+.mockup-small-184 { width: 184px; height: 69px; flex: none; }
+.mockup-small-120 { width: 120px; height: 45px; flex: none; }
+.mockup-lines { flex: 1; min-width: 0; }
+.mockup-line { height: 0.7rem; background: #cccccc;
+  border-radius: 0.2rem; margin: 0.35rem 0; width: 55%%; }
+.mockup-line-wide { width: 85%%; }
+.mockup-sale { max-width: 14rem; }
+.mockup-library-grid { display: grid; gap: 0.5rem;
+  grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.mockup-hero { position: relative; width: 100%%;
+  aspect-ratio: 3840 / 1240; border: 1px solid #cccccc;
+  background-color: #f0f0f0; background-size: cover;
+  background-repeat: no-repeat; background-position: center;
+  overflow: hidden; box-sizing: border-box; }
+.mockup-safe-area { position: absolute; left: 50%%; top: 50%%;
+  width: 22.4%%; height: 30.6%%; transform: translate(-50%%, -50%%);
+  border: 2px dashed #f9ab00; color: #f9ab00; font-size: 0.75rem;
+  display: flex; align-items: flex-start; justify-content: center;
+  box-sizing: border-box; }
+.mockup-safe-area span { background: rgba(0,0,0,0.55);
+  padding: 0 0.3rem; }
+.mockup-hero-logo { position: absolute; left: 4%%; bottom: 8%%;
+  width: 33%%; aspect-ratio: 1280 / 720;
+  background-size: contain; background-repeat: no-repeat;
+  background-position: left bottom; }
+.mockup-hero-logo.mockup-missing { border: 1px dashed #cccccc;
+  color: #555555; }
+@media (max-width: 40rem) {
+  .mockup-store-top { grid-template-columns: minmax(0, 1fr); }
+  .mockup-small-184 { width: 138px; height: 52px; }
+}
 summary { cursor: pointer; font-weight: 600; }
 @media (prefers-color-scheme: dark) {
   body { background: #121212; color: #e8e8e8; }
@@ -6823,8 +7368,12 @@ summary { cursor: pointer; font-weight: 600; }
   .asset-note, .asset-meta, .asset-omitted, .asset-missing,
   .asset-small-row { color: #aaaaaa; }
   .asset-card, .asset-frame, .asset-small-184,
-  .asset-small-120 { border-color: #444444; }
-  .asset-frame { background-color: #2a2a2a; }
+  .asset-small-120, .mockup, .mockup-img, .mockup-hero,
+  .mockup-list-row { border-color: #444444; }
+  .asset-frame, .mockup-img, .mockup-hero {
+    background-color: #2a2a2a; }
+  .mockup-missing { color: #aaaaaa; }
+  .mockup-line { background: #444444; }
   .asset-checkerboard { background-color: #2a2a2a; }
   .asset-status-ok { color: #7ee2a0; }
   .asset-status-bad { color: #f2b8b5; }
