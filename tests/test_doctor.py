@@ -811,11 +811,18 @@ class TestBuildChecks(DoctorTestCase):
         self.assert_no_code(payload, "SRD007")
 
     def test_redistributable_dlls_are_not_system(self):
+        # June 2010 DirectX DLLs aggregate into one SRD086 info;
+        # d3dcompiler_47 is not in that package and stays a
+        # missing-DLL error.
         self.write("game.exe", make_pe(imports=[
             "xaudio2_7.dll", "xinput1_3.dll", "d3dcompiler_47.dll"]))
         code, payload = self.check_json()
         self.assertEqual(code, 1)
-        self.assertEqual(self.codes(payload).count("SRD006"), 3)
+        self.assertEqual(self.codes(payload).count("SRD006"), 1)
+        self.assertEqual(self.codes(payload).count("SRD086"), 1)
+        finding = [f for f in payload["findings"]
+                   if f["code"] == "SRD006"][0]
+        self.assertIn("d3dcompiler_47.dll", finding["message"])
 
     def test_corrupt_import_structure_warns(self):
         # Import directory RVA pointing outside every section.
@@ -943,6 +950,188 @@ class TestBuildChecks(DoctorTestCase):
         self.write("msvcp140d.dll", make_pe())
         code, payload = self.check_json()
         self.assertEqual(self.codes(payload).count("SRD061"), 1)
+        self.assert_no_code(payload, "SRD086")
+
+    def test_vcpp_redistributable_aggregated_as_info(self):
+        self.write("game.exe", make_pe(imports=[
+            "MSVCP140.dll", "VCRUNTIME140_1.dll", "concrt140.dll"]))
+        self.write("plugin.dll", make_pe(imports=["msvcp140.dll"]))
+        code, payload = self.check_json()
+        self.assertEqual(code, 0, payload)  # info only
+        self.assert_no_code(payload, "SRD006")
+        findings = [f for f in payload["findings"]
+                    if f["code"] == "SRD086"]
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]["severity"], "info")
+        self.assertIn("Visual C++ 2015-2022 Redistributable (x64)",
+                      findings[0]["message"])
+        self.assertIn("msvcp140.dll", findings[0]["message"])
+        self.assertIn("vcruntime140_1.dll", findings[0]["message"])
+        code, _ = self.check_json("--fail-on", "warning")
+        self.assertEqual(code, 0)
+
+    def test_vcpp_generations_and_architectures_separate(self):
+        self.write("game.exe", make_pe(imports=["msvcp120.dll"]))
+        self.write("helper.dll", make_pe(
+            machine=0x014C, imports=["msvcp140.dll", "mfc140u.dll"]))
+        code, payload = self.check_json()
+        self.assertEqual(code, 0, payload)
+        messages = [f["message"] for f in payload["findings"]
+                    if f["code"] == "SRD086"]
+        self.assertEqual(len(messages), 2)
+        self.assertTrue(any("Visual C++ 2013" in m and "(x64)" in m
+                            for m in messages))
+        self.assertTrue(any("Visual C++ 2015-2022" in m
+                            and "(x86)" in m for m in messages))
+
+    def test_bundled_vcpp_copy_is_quiet(self):
+        self.write("game.exe", make_pe(imports=[
+            "MSVCP140.dll", "VCRUNTIME140.dll", "ucrtbase.dll"]))
+        for name in ("msvcp140.dll", "vcruntime140.dll",
+                     "ucrtbase.dll"):
+            self.write(name, make_pe())
+        code, payload = self.check_json()
+        self.assertEqual(code, 0, payload)
+        self.assert_no_code(payload, "SRD086")
+
+    def test_mismatched_bundled_vcpp_stays_error(self):
+        self.write("game.exe", make_pe(imports=["msvcp140.dll"]))
+        self.write("msvcp140.dll", make_pe(machine=0x014C))
+        code, payload = self.check_json()
+        self.assertEqual(code, 1)
+        self.assert_code(payload, "SRD005")
+        self.assert_no_code(payload, "SRD086")
+
+    def test_corrupt_bundled_vcpp_stays_error(self):
+        self.write("game.exe", make_pe(imports=["msvcp140.dll"]))
+        self.write("msvcp140.dll", b"not a PE file")
+        code, payload = self.check_json()
+        self.assertEqual(code, 1)
+        self.assert_code(payload, "SRD006")
+        self.assert_no_code(payload, "SRD086")
+
+    def test_delay_loaded_redistributable_is_info(self):
+        self.write("game.exe", make_pe(
+            imports=["KERNEL32.dll"], delay_imports=["msvcp140.dll"]))
+        code, payload = self.check_json()
+        self.assertEqual(code, 0, payload)
+        self.assert_no_code(payload, "SRD007")
+        findings = [f for f in payload["findings"]
+                    if f["code"] == "SRD086"]
+        self.assertEqual(len(findings), 1)
+        self.assertIn("delay-loaded", findings[0]["message"])
+
+    def test_directx_redistributable_aggregated(self):
+        self.write("game.exe", make_pe(imports=[
+            "d3dx11_43.dll", "xaudio2_7.dll", "xinput1_3.dll",
+            "d3d11.dll", "xaudio2_9.dll"]))
+        code, payload = self.check_json()
+        self.assertEqual(code, 0, payload)
+        self.assert_no_code(payload, "SRD006")
+        findings = [f for f in payload["findings"]
+                    if f["code"] == "SRD086"]
+        self.assertEqual(len(findings), 1)
+        self.assertIn("DirectX End-User Runtimes (June 2010) (x64)",
+                      findings[0]["message"])
+
+    def test_dotnet_framework_from_mscoree_and_config(self):
+        self.write("game.exe", make_pe(imports=["mscoree.dll"]))
+        self.write("game.exe.config",
+                   '<configuration><startup>'
+                   '<supportedRuntime version="v4.0" '
+                   'sku=".NETFramework,Version=v4.7.2"/>'
+                   '</startup></configuration>')
+        code, payload = self.check_json()
+        self.assertEqual(code, 0, payload)
+        self.assert_no_code(payload, "SRD006")
+        findings = [f for f in payload["findings"]
+                    if f["code"] == "SRD086"]
+        self.assertEqual(len(findings), 1)
+        self.assertIn(".NET Framework 4.7.2 (x64)",
+                      findings[0]["message"])
+
+    def test_dotnet_framework_version_unknown_without_config(self):
+        self.write("game.exe", make_pe(imports=["mscoree.dll"]))
+        code, payload = self.check_json()
+        findings = [f for f in payload["findings"]
+                    if f["code"] == "SRD086"]
+        self.assertEqual(len(findings), 1)
+        self.assertIn(".NET Framework version unknown",
+                      findings[0]["message"])
+
+    def test_modern_dotnet_runtimeconfig_framework(self):
+        self.write("game.runtimeconfig.json", json.dumps({
+            "runtimeOptions": {"framework": {
+                "name": "Microsoft.NETCore.App",
+                "version": "8.0.0"}}}))
+        code, payload = self.check_json()
+        self.assertEqual(code, 0, payload)
+        findings = [f for f in payload["findings"]
+                    if f["code"] == "SRD086"]
+        self.assertEqual(len(findings), 1)
+        self.assertIn(".NET 8.0 runtime (Microsoft.NETCore.App) (x64)",
+                      findings[0]["message"])
+        self.assertEqual(findings[0]["path"],
+                         "game.runtimeconfig.json")
+
+    def test_modern_dotnet_self_contained_is_quiet(self):
+        self.write("game.runtimeconfig.json", json.dumps({
+            "runtimeOptions": {"includedFrameworks": [{
+                "name": "Microsoft.NETCore.App",
+                "version": "8.0.0"}]}}))
+        code, payload = self.check_json()
+        self.assert_no_code(payload, "SRD086")
+        self.write("game.runtimeconfig.json", json.dumps({
+            "runtimeOptions": {"framework": {
+                "name": "Microsoft.NETCore.App",
+                "version": "8.0.0"}}}))
+        self.write("coreclr.dll", make_pe())
+        code, payload = self.check_json()
+        self.assert_no_code(payload, "SRD086")
+
+    def test_hostfxr_import_merges_with_runtimeconfig(self):
+        self.write("game.exe", make_pe(imports=["hostfxr.dll"]))
+        code, payload = self.check_json()
+        self.assertEqual(code, 0, payload)
+        self.assert_no_code(payload, "SRD006")
+        findings = [f for f in payload["findings"]
+                    if f["code"] == "SRD086"]
+        self.assertEqual(len(findings), 1)
+        self.assertIn("version unknown", findings[0]["message"])
+        self.write("game.runtimeconfig.json", json.dumps({
+            "runtimeOptions": {"framework": {
+                "name": "Microsoft.WindowsDesktop.App",
+                "version": "6.0.0"}}}))
+        code, payload = self.check_json()
+        findings = [f for f in payload["findings"]
+                    if f["code"] == "SRD086"]
+        self.assertEqual(len(findings), 1)
+        self.assertIn(".NET 6.0 runtime", findings[0]["message"])
+        self.assertIn("hostfxr.dll", findings[0]["message"])
+
+    def test_shipped_installer_annotates_redistributable(self):
+        self.write("game.exe", make_pe(imports=["msvcp140.dll"]))
+        self.write("redist/vc_redist.x64.exe", make_pe())
+        code, payload = self.check_json()
+        findings = [f for f in payload["findings"]
+                    if f["code"] == "SRD086"]
+        self.assertEqual(len(findings), 1)
+        self.assertIn("installer shipped (redist/vc_redist.x64.exe)",
+                      findings[0]["message"])
+        # An x86 installer does not cover the x64 need.
+        (self.build / "redist" / "vc_redist.x64.exe").unlink()
+        self.write("redist/vc_redist.x86.exe", make_pe())
+        code, payload = self.check_json()
+        findings = [f for f in payload["findings"]
+                    if f["code"] == "SRD086"]
+        self.assertEqual(len(findings), 1)
+        self.assertNotIn("installer shipped", findings[0]["message"])
+
+    def test_malformed_runtimeconfig_does_not_crash(self):
+        self.write("game.runtimeconfig.json", "{not json")
+        code, payload = self.check_json()
+        self.assertEqual(code, 0, payload)
+        self.assert_no_code(payload, "SRD086")
 
     def test_unity_data_pair_ok(self):
         self.write("UnityPlayer.dll", make_pe())
@@ -1831,6 +2020,125 @@ class TestAssets(DoctorTestCase):
         self.assertIn("256x256 or 512x512 ICO/PNG", out)
         self.assertIn("256x256 or 512x512 ICNS", out)
 
+    def test_achievement_icon_pairs_and_count(self):
+        self.write_full_set()
+        # Absent achievement icons are not reported.
+        code, payload = self.check_assets()
+        self.assertEqual(code, 0, payload)
+        for code_name in ("SRD072", "SRD073", "SRD074", "SRD075"):
+            self.assert_no_code(payload, code_name)
+        # A complete 256x256 pair in achievements/ passes; the
+        # count summary is the only achievement finding.
+        self.write_asset("achievements/FIRST_WIN_ACHIEVED.png",
+                         make_png(256, 256))
+        self.write_asset("achievements/FIRST_WIN_UNACHIEVED.png",
+                         make_png(256, 256) + b"\x00")
+        code, payload = self.check_assets()
+        self.assertEqual(code, 0, payload)
+        self.assertEqual(payload["summary"]["warnings"], 0, payload)
+        self.assertEqual(self.codes(payload).count("SRD073"), 1)
+        # Achieved only (suffix naming outside the folder): info,
+        # because Steam can grey it out automatically.
+        self.write_asset("SECOND_WIN_ACHIEVED.jpg",
+                         make_jpeg(256, 256))
+        code, payload = self.check_assets()
+        self.assertEqual(code, 0, payload)
+        pair = [f for f in payload["findings"]
+                if f["code"] == "SRD072"]
+        self.assertEqual(len(pair), 1, payload)
+        self.assertEqual(pair[0]["severity"], "info")
+
+    def test_achievement_icon_pair_problems(self):
+        self.write_full_set()
+        # Unachieved without achieved, a duplicated state, and an
+        # unnamed icon in the folder all warn as SRD072.
+        self.write_asset("achievements/LONELY_UNACHIEVED.png",
+                         make_png(256, 256))
+        self.write_asset("achievements/TWICE_ACHIEVED.png",
+                         make_png(256, 256) + b"\x01")
+        self.write_asset("achievements/TWICE_ACHIEVED.jpg",
+                         make_jpeg(256, 256))
+        self.write_asset("achievements/TWICE_UNACHIEVED.png",
+                         make_png(256, 256) + b"\x02")
+        self.write_asset("achievements/mystery.png",
+                         make_png(256, 256) + b"\x03")
+        code, payload = self.check_assets()
+        self.assertEqual(code, 0, payload)
+        pair = [f for f in payload["findings"]
+                if f["code"] == "SRD072"
+                and f["severity"] == "warning"]
+        self.assertEqual(len(pair), 3, payload)
+
+    def test_achievement_icon_duplicates(self):
+        self.write_full_set()
+        same = make_png(256, 256)
+        self.write_asset("achievements/ONE_ACHIEVED.png", same)
+        self.write_asset("achievements/ONE_UNACHIEVED.png",
+                         make_png(256, 256) + b"\x01")
+        # Byte-identical achieved icon for another achievement.
+        self.write_asset("achievements/TWO_ACHIEVED.png", same)
+        self.write_asset("achievements/TWO_UNACHIEVED.png",
+                         make_png(256, 256) + b"\x02")
+        # Achieved identical to its own unachieved icon.
+        self.write_asset("achievements/THREE_ACHIEVED.png",
+                         make_png(256, 256) + b"\x03")
+        self.write_asset("achievements/THREE_UNACHIEVED.png",
+                         make_png(256, 256) + b"\x03")
+        code, payload = self.check_assets()
+        self.assertEqual(self.codes(payload).count("SRD074"), 2,
+                         payload)
+
+    def test_achievement_icon_spec(self):
+        self.write_full_set()
+        self.write_asset("achievements/SMALL_ACHIEVED.png",
+                         make_png(32, 32))
+        self.write_asset("achievements/SMALL_UNACHIEVED.png",
+                         make_png(128, 128))
+        self.write_asset("achievements/WIDE_ACHIEVED.png",
+                         make_png(256, 128))
+        self.write_asset("achievements/WIDE_UNACHIEVED.png",
+                         make_png(512, 512))
+        self.write_asset("achievements/WEBP_ACHIEVED.webp",
+                         make_webp_vp8x(256, 256))
+        self.write_asset("achievements/WEBP_UNACHIEVED.png",
+                         b"not an image")
+        code, payload = self.check_assets()
+        spec = [f for f in payload["findings"]
+                if f["code"] == "SRD075"]
+        # 32px and non-square warn; 128px and 512px are info;
+        # WebP warns. The corrupt PNG is SRD032 instead.
+        self.assertEqual(
+            sorted(f["severity"] for f in spec),
+            ["info", "info", "warning", "warning", "warning"],
+            payload)
+        self.assertEqual(self.codes(payload).count("SRD032"), 1,
+                         payload)
+
+    def test_achievement_icon_count_limits(self):
+        self.write_full_set()
+        for i in range(101):
+            self.write_asset(
+                "achievements/ACH_%03d_ACHIEVED.png" % i,
+                make_png(256, 256) + bytes([i % 251, i // 251]))
+            self.write_asset(
+                "achievements/ACH_%03d_UNACHIEVED.png" % i,
+                make_png(256, 256) + bytes([i % 251, i // 251, 9]))
+        code, payload = self.check_assets()
+        count = [f for f in payload["findings"]
+                 if f["code"] == "SRD073"]
+        self.assertEqual(len(count), 1, payload)
+        self.assertEqual(count[0]["severity"], "warning")
+        self.assertIn("101", count[0]["message"])
+        # The 5,000 hard limit, exercised on synthetic records.
+        report = srd.Report("assets")
+        records = [{"api": "ACH_%d" % i, "state": "achieved",
+                    "rel": "achievements/%d.png" % i,
+                    "digest": None} for i in range(5001)]
+        srd._finish_achievement_icons(report, records)
+        hard = [f for f in report.findings if f.code == "SRD073"]
+        self.assertEqual(len(hard), 1)
+        self.assertEqual(hard[0].severity, "error")
+
     def test_artwork_format_and_extension_mismatch(self):
         self.write_full_set()
         # WebP capsule: right size, wrong format.
@@ -2546,6 +2854,440 @@ class TestAiDisclosure(DoctorTestCase):
                     "--ai-disclosure", str(path))
                 self.assertEqual(code, 0)
                 self.assert_no_code(payload, "SRD036")
+
+
+class TestStoreCopy(DoctorTestCase):
+    GOOD = (
+        "Name: Parcel Game\n"
+        "Short description: Collect parcels and grow your route.\n"
+        "About: A relaxing management game about collecting "
+        "parcels across the city.\n"
+        "Tags: Simulation, Management, Indie, Casual, Relaxing\n"
+        "Support: support@example.com\n"
+        "EULA: none\n"
+        "Third-party account: none\n"
+        "DRM: none\n"
+        "Anti-cheat: none\n")
+
+    def copy(self, text, name="copy.md"):
+        path = self.root / name
+        path.write_text(text, encoding="utf-8")
+        return str(path)
+
+    def test_good_copy_passes(self):
+        code, payload = self.check_json(
+            "--store-copy", self.copy(self.GOOD))
+        self.assertEqual(code, 0)
+        for n in range(64, 86):
+            self.assert_no_code(payload, "SRD%03d" % n)
+
+    def test_korean_labels_and_headings(self):
+        text = (
+            "## 이름\nParcel Game\n"
+            "짧은 설명: 택배를 모아 배송 경로를 키우는 게임입니다.\n"
+            "게임 소개: 도시 곳곳의 택배를 집하하는 경영 게임.\n"
+            "태그: 시뮬레이션, 경영, 인디, 캐주얼, 힐링\n"
+            "문의: support@example.com\n"
+            "사용권 계약: 없음\n"
+            "제3자 계정: 없음\n"
+            "DRM: 없음\n"
+            "안티치트: 없음\n")
+        code, payload = self.check_json(
+            "--store-copy", self.copy(text))
+        self.assertEqual(code, 0)
+        for n in range(64, 86):
+            self.assert_no_code(payload, "SRD%03d" % n)
+
+    def test_missing_and_empty_file(self):
+        code, payload = self.check_json(
+            "--store-copy", str(self.root / "nope.md"))
+        self.assertEqual(code, 1)
+        self.assert_code(payload, "SRD064")
+        code, payload = self.check_json(
+            "--store-copy", self.copy("   \n"))
+        self.assertEqual(code, 1)
+        self.assert_code(payload, "SRD064")
+
+    def test_price_date_link_placeholder_warn(self):
+        text = (
+            "Short description: TODO coming soon for only $19.99!\n"
+            "About: Launching on March 4th, 2027. See "
+            "https://example.com or mail help@example.com. "
+            "50% off at launch.\n"
+            "Tags: Indie, Indie\n")
+        code, payload = self.check_json(
+            "--store-copy", self.copy(text))
+        self.assertEqual(code, 0)  # warnings only, default fail-on
+        for expected in ("SRD065", "SRD066", "SRD067", "SRD068",
+                         "SRD069", "SRD071"):
+            self.assert_code(payload, expected)
+        code, payload = self.check_json(
+            "--store-copy", self.copy(text), "--fail-on", "warning")
+        self.assertEqual(code, 1)
+
+    def test_korean_price_and_date_warn(self):
+        text = self.GOOD.replace(
+            "Collect parcels and grow your route.",
+            "곧 출시 예정, 단돈 19,900원!")
+        code, payload = self.check_json(
+            "--store-copy", self.copy(text))
+        self.assert_code(payload, "SRD066")
+        self.assert_code(payload, "SRD067")
+
+    def test_tags_too_many_and_support_without_contact(self):
+        tags = ", ".join("Tag%d" % i for i in range(21))
+        text = self.GOOD.replace(
+            "Simulation, Management, Indie, Casual, Relaxing", tags)
+        text = text.replace("support@example.com", "in-game menu")
+        code, payload = self.check_json(
+            "--store-copy", self.copy(text))
+        self.assert_code(payload, "SRD069")
+        self.assert_code(payload, "SRD068")
+
+    def test_short_description_length_and_markup(self):
+        text = self.GOOD.replace(
+            "Collect parcels and grow your route.",
+            "[b]" + "word " * 80 + "[/b]")
+        code, payload = self.check_json(
+            "--store-copy", self.copy(text))
+        self.assertEqual(self.codes(payload).count("SRD070"), 2)
+
+    def test_unlabelled_description_still_checked(self):
+        code, payload = self.check_json(
+            "--store-copy",
+            self.copy("A great game. Now available for 9.99 USD!"))
+        self.assert_code(payload, "SRD066")
+        self.assert_code(payload, "SRD067")
+        self.assert_code(payload, "SRD069")  # no tags
+        self.assert_code(payload, "SRD070")  # no short description
+        self.assert_code(payload, "SRD071")  # no name
+
+    def test_no_english_copy_warns(self):
+        text = (
+            "이름: 택배 게임\n"
+            "짧은 설명: 택배를 모아 배송 경로를 키우는 게임입니다.\n"
+            "게임 소개: 도시 곳곳의 택배를 집하하는 경영 게임.\n"
+            "태그: 시뮬레이션, 경영, 인디, 캐주얼, 힐링\n")
+        code, payload = self.check_json(
+            "--store-copy", self.copy(text))
+        self.assert_code(payload, "SRD071")
+
+    def test_disclosure_all_missing_is_info(self):
+        text = self.GOOD.split("EULA:")[0]
+        code, payload = self.check_json(
+            "--store-copy", self.copy(text))
+        self.assertEqual(code, 0)
+        hits = [f for f in payload["findings"]
+                if f["code"] == "SRD082"]
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["severity"], "info")
+
+    def test_disclosure_partial_missing_warns(self):
+        text = self.GOOD.replace("DRM: none\n", "")
+        code, payload = self.check_json(
+            "--store-copy", self.copy(text))
+        self.assert_code(payload, "SRD082")
+        hits = [f for f in payload["findings"]
+                if f["code"] == "SRD082"]
+        self.assertEqual(hits[0]["severity"], "warning")
+        self.assertIn("DRM", hits[0]["message"])
+
+    def test_eula_link_stub_and_legal_lines_warn(self):
+        text = self.GOOD.replace(
+            "EULA: none",
+            "EULA: https://example.com/eula\n"
+            "Legal lines: See the EULA for terms.")
+        code, payload = self.check_json(
+            "--store-copy", self.copy(text))
+        self.assertEqual(self.codes(payload).count("SRD083"), 2)
+        text = self.GOOD.replace("EULA: none",
+                                 "EULA: Be nice. No refunds.")
+        code, payload = self.check_json(
+            "--store-copy", self.copy(text))
+        self.assertEqual(self.codes(payload).count("SRD083"), 1)
+        text = self.GOOD.replace(
+            "EULA: none", "EULA: " + "License terms apply. " * 20)
+        code, payload = self.check_json(
+            "--store-copy", self.copy(text))
+        self.assert_no_code(payload, "SRD083")
+
+    def test_third_party_generic_and_scope(self):
+        text = self.GOOD.replace(
+            "Third-party account: none",
+            "Third-party account: A third-party account is required.")
+        code, payload = self.check_json(
+            "--store-copy", self.copy(text))
+        hits = [f for f in payload["findings"]
+                if f["code"] == "SRD084"]
+        self.assertEqual([h["severity"] for h in hits],
+                         ["warning", "info"])
+        text = self.GOOD.replace(
+            "Third-party account: none",
+            "Third-party account: An EA App account is required "
+            "for all players.")
+        code, payload = self.check_json(
+            "--store-copy", self.copy(text))
+        self.assert_no_code(payload, "SRD084")
+
+    def test_drm_anti_cheat_generic_warns(self):
+        text = self.GOOD.replace("DRM: none", "DRM: Other")
+        text = text.replace("Anti-cheat: none",
+                            "Anti-cheat: anti-cheat")
+        code, payload = self.check_json(
+            "--store-copy", self.copy(text))
+        self.assertEqual(self.codes(payload).count("SRD085"), 2)
+        text = self.GOOD.replace("DRM: none", "DRM: Denuvo")
+        text = text.replace("Anti-cheat: none",
+                            "Anti-cheat: Easy Anti-Cheat")
+        code, payload = self.check_json(
+            "--store-copy", self.copy(text))
+        self.assert_no_code(payload, "SRD085")
+
+    def test_disclosure_none_contradicted_by_build(self):
+        self.write("EasyAntiCheat_x64.dll", b"x" * 64)
+        self.write("EULA.txt", b"terms")
+        code, payload = self.check_json(
+            "--store-copy", self.copy(self.GOOD))
+        self.assert_code(payload, "SRD085")
+        self.assert_code(payload, "SRD083")
+
+    def test_config_store_copy_and_cli_wins(self):
+        good = self.copy(self.GOOD)
+        cfg = self.root / "cfg.json"
+        cfg.write_text(json.dumps({"store_copy": "copy.md"}),
+                       encoding="utf-8")
+        code, payload = self.check_json("--config", str(cfg))
+        self.assertEqual(code, 0)
+        self.assert_no_code(payload, "SRD064")
+        code, payload = self.check_json(
+            "--config", str(cfg),
+            "--store-copy", str(self.root / "nope.md"))
+        self.assert_code(payload, "SRD064")
+        self.assertTrue(good)
+
+    def test_empty_path_and_output_protection(self):
+        code, _, err = self.check("--store-copy", "")
+        self.assertEqual(code, 2)
+        self.assertIn("must not be empty", err)
+        path = self.copy(self.GOOD)
+        code, _, err = self.check("--store-copy", path,
+                                  "--output", path)
+        self.assertEqual(code, 2)
+        self.assertIn("--store-copy file", err)
+        self.assertEqual(Path(path).read_text(encoding="utf-8"),
+                         self.GOOD)
+
+
+
+class TestCloudConfig(DoctorTestCase):
+    GOOD = {
+        "byte_quota_per_user": 209715200,
+        "max_files_per_user": 100,
+        "root_paths": [
+            {"root": "WinAppDataLocalLow",
+             "subdirectory": "MyGame/{64BitSteamID}",
+             "pattern": "*.sav", "os": "All", "recursive": False},
+        ],
+        "root_overrides": [
+            {"original_root": "WinAppDataLocalLow", "os": "Mac",
+             "new_root": "MacAppSupport",
+             "add_replace_path": "MyGame"},
+            {"original_root": "WinAppDataLocalLow", "os": "Linux",
+             "new_root": "LinuxXdgDataHome",
+             "add_replace_path": "MyGame"},
+        ],
+        "expected_files": [
+            {"name": "save1.sav", "max_bytes": 1048576},
+            {"name": "save2.sav", "max_bytes": 1048576},
+        ],
+    }
+
+    def cloud(self, data, name="cloud.json"):
+        path = self.root / name
+        if isinstance(data, str):
+            path.write_text(data, encoding="utf-8")
+        else:
+            path.write_text(json.dumps(data), encoding="utf-8")
+        return str(path)
+
+    def variant(self, **changes):
+        data = json.loads(json.dumps(self.GOOD))
+        data.update(changes)
+        return data
+
+    def test_good_cloud_draft_passes(self):
+        code, payload = self.check_json(
+            "--cloud-config", self.cloud(self.GOOD))
+        self.assertEqual(code, 0)
+        for n in range(76, 82):
+            self.assert_no_code(payload, "SRD%03d" % n)
+
+    def test_missing_empty_and_malformed_file(self):
+        code, payload = self.check_json(
+            "--cloud-config", str(self.root / "nope.json"))
+        self.assertEqual(code, 1)
+        self.assert_code(payload, "SRD076")
+        for text in ("   \n", "{not json", "[1, 2]"):
+            code, payload = self.check_json(
+                "--cloud-config", self.cloud(text))
+            self.assertEqual(code, 1, text)
+            self.assert_code(payload, "SRD076")
+
+    def test_unknown_keys_and_placeholder_warn(self):
+        data = self.variant(byte_quota=123, note="TODO")
+        code, payload = self.check_json(
+            "--cloud-config", self.cloud(data))
+        self.assertEqual(self.codes(payload).count("SRD076"), 2)
+
+    def test_quota_and_file_count_must_be_positive_ints(self):
+        for changes in ({"byte_quota_per_user": 0},
+                        {"byte_quota_per_user": -5},
+                        {"byte_quota_per_user": "100MB"},
+                        {"byte_quota_per_user": True},
+                        {"max_files_per_user": None}):
+            code, payload = self.check_json(
+                "--cloud-config", self.cloud(self.variant(**changes)))
+            self.assertEqual(code, 1, changes)
+            self.assert_code(payload, "SRD077")
+
+    def test_root_and_subdirectory_problems(self):
+        data = self.variant(root_paths=[
+            {"root": "C:/Users/me/Saves", "pattern": "*.sav"},
+            {"root": "WinSavedGames",
+             "subdirectory": "../escape/{UserName}",
+             "pattern": "*.sav", "os": "Linux"},
+        ], root_overrides=[])
+        code, payload = self.check_json(
+            "--cloud-config", self.cloud(data))
+        self.assertEqual(code, 1)
+        # Unknown root, absolute/.. subdirectory, unknown variable
+        # and root/OS mismatch are all SRD078.
+        self.assertGreaterEqual(
+            self.codes(payload).count("SRD078"), 4)
+
+    def test_no_root_paths_is_error(self):
+        code, payload = self.check_json(
+            "--cloud-config",
+            self.cloud(self.variant(root_paths=[])))
+        self.assertEqual(code, 1)
+        self.assert_code(payload, "SRD078")
+
+    def test_pattern_problems(self):
+        data = self.variant(root_paths=[
+            {"root": "SteamCloudDocuments",
+             "subdirectory": "MyGame/{Steam3AccountID}",
+             "pattern": "saves/*.sav"},
+            {"root": "SteamCloudDocuments",
+             "subdirectory": "MyGame/{Steam3AccountID}",
+             "pattern": "*", "recursive": True},
+            {"root": "SteamCloudDocuments",
+             "subdirectory": "MyGame/{Steam3AccountID}",
+             "pattern": "*.ini"},
+            {"root": "SteamCloudDocuments",
+             "subdirectory": "MyGame/{Steam3AccountID}",
+             "pattern": "*.ini"},
+            {"root": "SteamCloudDocuments",
+             "subdirectory": "MyGame/{Steam3AccountID}"},
+        ], root_overrides=[])
+        code, payload = self.check_json(
+            "--cloud-config", self.cloud(data))
+        self.assertEqual(code, 1)
+        # Separator, whole-tree, machine-local x2, duplicate and
+        # missing pattern.
+        self.assertGreaterEqual(
+            self.codes(payload).count("SRD079"), 5)
+
+    def test_os_restriction_and_override_problems(self):
+        data = self.variant(
+            root_paths=[
+                {"root": "WinAppDataLocalLow",
+                 "subdirectory": "MyGame/{64BitSteamID}",
+                 "pattern": "*.sav", "os": "Windows"},
+            ],
+            root_overrides=[
+                {"original_root": "WinAppDataLocalLow",
+                 "os": "Mac", "new_root": "MacAppSupport"},
+                {"original_root": "LinuxHome", "os": "Mac",
+                 "new_root": "MacHome"},
+                {"original_root": "WinAppDataLocalLow",
+                 "os": "Mac", "new_root": "MacAppSupport"},
+                {"original_root": "WinAppDataLocalLow",
+                 "os": "All", "new_root": "MacAppSupport"},
+            ],
+            app_id=1234560, shared_cloud_app_id=1234560)
+        code, payload = self.check_json(
+            "--cloud-config", self.cloud(data))
+        self.assertEqual(code, 1)
+        # Restricted root with override (error), undeclared root,
+        # duplicate override, All override, shared == own and the
+        # restriction warning itself.
+        self.assertGreaterEqual(
+            self.codes(payload).count("SRD080"), 5)
+
+    def test_single_platform_root_without_override_warns(self):
+        data = self.variant(root_overrides=[])
+        code, payload = self.check_json(
+            "--cloud-config", self.cloud(data))
+        self.assertEqual(code, 0)  # warning only
+        self.assert_code(payload, "SRD080")
+        code, payload = self.check_json(
+            "--cloud-config", self.cloud(data),
+            "--fail-on", "warning")
+        self.assertEqual(code, 1)
+
+    def test_expected_files_over_quota_and_limits(self):
+        data = self.variant(
+            byte_quota_per_user=3000000,
+            max_files_per_user=2,
+            expected_files=[
+                {"name": "a.sav", "max_bytes": 2000000},
+                {"name": "b.sav", "max_bytes": 2000000},
+                {"name": "huge.sav",
+                 "max_bytes": 300 * 1024 * 1024},
+                {"name": "bad.sav", "max_bytes": "big"},
+            ])
+        code, payload = self.check_json(
+            "--cloud-config", self.cloud(data))
+        self.assertEqual(code, 1)
+        # Count over cap, total over quota, huge file, bad size.
+        self.assertGreaterEqual(
+            self.codes(payload).count("SRD081"), 4)
+
+    def test_expected_files_headroom_warns(self):
+        data = self.variant(
+            byte_quota_per_user=10000000,
+            max_files_per_user=100,
+            expected_files=[
+                {"name": "a.sav", "max_bytes": 9000000}])
+        code, payload = self.check_json(
+            "--cloud-config", self.cloud(data))
+        self.assert_code(payload, "SRD077")
+
+    def test_config_cloud_config_and_cli_wins(self):
+        self.cloud(self.GOOD)
+        cfg = self.root / "cfg.json"
+        cfg.write_text(json.dumps({"cloud_config": "cloud.json"}),
+                       encoding="utf-8")
+        code, payload = self.check_json("--config", str(cfg))
+        self.assertEqual(code, 0)
+        self.assert_no_code(payload, "SRD076")
+        code, payload = self.check_json(
+            "--config", str(cfg),
+            "--cloud-config", str(self.root / "nope.json"))
+        self.assert_code(payload, "SRD076")
+
+    def test_empty_path_and_output_protection(self):
+        code, _, err = self.check("--cloud-config", "")
+        self.assertEqual(code, 2)
+        self.assertIn("must not be empty", err)
+        path = self.cloud(self.GOOD)
+        before = Path(path).read_text(encoding="utf-8")
+        code, _, err = self.check("--cloud-config", path,
+                                  "--output", path)
+        self.assertEqual(code, 2)
+        self.assertIn("--cloud-config file", err)
+        self.assertEqual(Path(path).read_text(encoding="utf-8"),
+                         before)
 
 
 class TestConfig(DoctorTestCase):
@@ -4482,6 +5224,61 @@ class TestHtmlAndOutput(DoctorTestCase):
         self.assertIn("mockup-hero-logo", mockups)
         self.assertNotIn("<script", out)
 
+    def test_html_mockup_2b_controls_and_page_background(self):
+        assets = self._assets_dir()
+        self.write("page_background.png", make_png(1438, 810),
+                   base=assets)
+        self.write("library_hero.png", make_png(3840, 1240),
+                   base=assets)
+        self.write("library_logo.png",
+                   make_png(1280, 400, color_type=6), base=assets)
+        for i in range(3):
+            self.write("screenshot_%d.png" % i,
+                       make_png(1920, 1080) + bytes([i]),
+                       base=assets)
+        code, out, _ = self.check("--format", "html",
+                                  "--assets", str(assets))
+        mockups = out[out.index("Approximate store"):out.index(
+            'class="asset-grid"')]
+        # Page background applied behind the store mockup, reusing
+        # the single embedded copy (6 images embedded in total).
+        self.assertIn("mockup-store-has-bg", mockups)
+        self.assertIn("Page background applied:", mockups)
+        self.assertIn("page_background.png", mockups)
+        self.assertEqual(out.count("data:image/"), 6)
+        # Screenshot picker: one radio per screenshot, first
+        # checked, thumbnail labels bound to the radios.
+        self.assertEqual(mockups.count('name="mockup-screenshot"'), 3)
+        self.assertIn('id="srd-shot-1" checked', mockups)
+        self.assertIn('for="srd-shot-3"', mockups)
+        self.assertIn("mockup-shot-layer-3", mockups)
+        self.assertIn("#srd-shot-3:checked", out)
+        # Logo position radios plus safe-area toggle, CSS only.
+        self.assertEqual(
+            mockups.count('name="mockup-logo-position"'), 5)
+        self.assertIn('id="srd-logo-bottom-left" checked', mockups)
+        self.assertIn('for="srd-logo-center"', mockups)
+        self.assertIn('id="srd-safe-area" checked', mockups)
+        self.assertIn("#srd-logo-center:checked", out)
+        self.assertIn("#srd-safe-area:not(:checked)", out)
+        self.assertNotIn("<script", out)
+
+    def test_html_mockup_page_background_absent_note(self):
+        assets = self._assets_dir()
+        self.write("header_capsule.png", make_png(920, 430),
+                   base=assets)
+        code, out, _ = self.check("--format", "html",
+                                  "--assets", str(assets))
+        mockups = out[out.index("Approximate store"):out.index(
+            'class="asset-grid"')]
+        self.assertIn("Page background: not supplied", mockups)
+        self.assertNotIn("mockup-store-has-bg", mockups)
+        # No screenshots: missing placeholder, no picker radios.
+        self.assertNotIn('name="mockup-screenshot"', mockups)
+        self.assertIn("Screenshot: missing", mockups)
+        # No hero: no logo-position controls.
+        self.assertNotIn('name="mockup-logo-position"', mockups)
+
     def test_html_no_asset_preview_without_assets(self):
         code, out, _ = self.check("--format", "html")
         self.assertEqual(code, 0)
@@ -4873,22 +5670,22 @@ class TestContractStability(DoctorTestCase):
     """1.x contract: version, rule codes, completion, JSON, exit codes."""
 
     def test_version_is_1_1_0_everywhere(self):
-        self.assertEqual(srd.__version__, "1.5.0")
+        self.assertEqual(srd.__version__, "1.6.0")
         pyproject = (Path(__file__).resolve().parent.parent
                      / "pyproject.toml").read_text(encoding="utf-8")
-        self.assertIn('version = "1.5.0"', pyproject)
+        self.assertIn('version = "1.6.0"', pyproject)
         with self.assertRaises(SystemExit) as ctx:
             with redirect_stdout(io.StringIO()) as out:
                 srd.main(["--version"])
         self.assertEqual(ctx.exception.code, 0)
         self.assertEqual(out.getvalue().strip(),
-                         "steam-release-doctor 1.5.0")
+                         "steam-release-doctor 1.6.0")
 
     def test_rule_codes_complete_and_described(self):
-        expected = ({"SRD%03d" % n for n in range(1, 64)}
+        expected = ({"SRD%03d" % n for n in range(1, 87)}
                     | {"SRD%03d" % n for n in range(100, 148)})
         self.assertEqual(set(srd.RULE_DESCRIPTIONS), expected)
-        self.assertEqual(len(srd.RULE_DESCRIPTIONS), 111)
+        self.assertEqual(len(srd.RULE_DESCRIPTIONS), 134)
         for code, text in srd.RULE_DESCRIPTIONS.items():
             self.assertTrue(text.strip(), code)
         source = (Path(__file__).resolve().parent.parent

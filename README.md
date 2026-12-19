@@ -46,6 +46,8 @@ steam-release-doctor --version
 | `--assets DIR` | Also check store/library artwork in `DIR` (see sizes below) |
 | `--ai-disclosure FILE` | Check that an AI disclosure draft file is prepared |
 | `--require-ai-disclosure` | Treat a missing AI disclosure draft as an error |
+| `--store-copy FILE` | Check a store-page copy draft file (see below) |
+| `--cloud-config FILE` | Check a Steam Cloud configuration draft file (see below) |
 | `--config FILE` | Read settings from a config file (see `init-config`) |
 | `--format text\|json\|github\|sarif\|html` | Output format (default `text`) |
 | `--fail-on error\|warning\|never` | Lowest severity that makes the exit code 1 |
@@ -64,7 +66,8 @@ steam-release-doctor --version
 `init-config [path]` writes a config template you can edit and pass back with
 `--config`. Config keys are `ignore`, `expect_exe`, `max_file_mb`,
 `max_total_mb`, `require_steam_api`, `fail_on`, `assets`, `ai_disclosure`,
-`require_ai_disclosure`, `scripts`, `scan_content`, and `duplicates`.
+`require_ai_disclosure`, `store_copy`, `cloud_config`, `scripts`, `scan_content`, and
+`duplicates`.
 Relative paths in a config file are resolved relative to the config file's
 folder, and command-line options override config values. `check-scripts`
 also accepts `--config` (the `scan_content` and `fail_on` keys apply).
@@ -100,6 +103,12 @@ scripts complete commands, options (including `-h`), `--format` and
   error if the DLL is absent from the build entirely, and a warning if it is
   present only in a different folder than the executable (loader search-path
   problem).
+- Redistributable packages your imports imply (SRD086, info, one finding
+  per package and architecture): VC++ 2005-2022, DirectX June 2010,
+  .NET Framework, and modern .NET. Unshipped redistributable DLLs are
+  reported here instead of as missing-DLL errors, since declaring the
+  package in Steamworks' Redistributables tab also resolves them;
+  shipped copies and bundled installers are noted.
 - Debug symbols and Unity `*_DoNotShip` / `*_BackUpThisFolder_ButDontShipItWithYourGame`
   folders.
 - Debug CRT DLLs such as `MSVCP*D.dll`, `VCRUNTIME*D.dll`, and
@@ -169,6 +178,14 @@ missing file is not an error: Page Background 1438×810, Bundle Header
 1920×622. A present file with the wrong dimensions is an error
 (SRD026); a non-JPG App Icon is a warning (SRD032).
 
+Achievement icons in the same folder are also checked only when present
+(an `achievements/` subfolder, or file names ending in `_ACHIEVED` /
+`_UNACHIEVED`); with no such icons, nothing is reported. Pair mismatches
+are SRD072, the icon count is SRD073 (summary info, a warning above 100
+achievements, and an error above 5,000), byte-identical icon reuse is
+SRD074, and format, non-square, or under-64px icons are SRD075 warnings
+(with size guidance as info); corrupt icons reuse SRD032.
+
 ### AI disclosure (`--ai-disclosure`)
 
 Steam's Content Survey asks whether your game contains Pre-Generated AI
@@ -176,6 +193,41 @@ content (made with AI tools during development and shipped with the game) or
 Live-Generated AI content (created by AI while the game runs). This tool only
 checks that you have prepared a disclosure draft file describing that; it does
 not submit the survey for you.
+
+### Store copy (`--store-copy`)
+
+`--store-copy FILE` checks a store-page copy draft (SRD064-SRD071).
+Use labelled sections (`Name`, `Short description`, `About`, `Tags`,
+`Support`; Korean labels and Markdown headings also work, and unlabelled
+text counts as `About`). A missing, unreadable, or empty file is an
+error (SRD064); the rest are warnings: TODO/TBD placeholders (SRD065),
+price or discount expressions (SRD066), date or release expressions
+(SRD067), links or contact details in the description and a support
+section with no contact detail (SRD068), missing, too few, too many,
+or duplicate tags (SRD069), a missing or overlong short description,
+markup, or a missing `About` section (SRD070), and a missing game name
+or no English copy (SRD071). These are heuristics, so in-game prices or
+story dates can be false positives; suppress confirmed cases with a
+baseline.
+
+Disclosure sections (`EULA`, `Third-party account`, `DRM`, `Anti-cheat`,
+`Legal lines`; Korean labels also work) are checked too (SRD082-SRD085):
+undecided disclosures (info when all are absent, warning when some are
+missing), an EULA that is only a link or very short or mentioned in the
+legal lines, a third-party account with no provider name, and DRM or
+anti-cheat with no service name. If the build contains anti-cheat/DRM
+files or an `EULA*.txt` while the draft says `none`, that contradiction
+is a warning.
+
+### Steam Cloud (`--cloud-config`)
+
+`--cloud-config FILE` checks a Steam Cloud configuration draft in JSON
+(SRD076-SRD081; config key `cloud_config`). It covers a
+missing/unreadable/invalid draft (SRD076), byte quota and max files
+(SRD077), root paths and subdirectories (SRD078), file patterns
+(SRD079), OS restrictions and root overrides (SRD080), and expected
+save files (SRD081). It does not read your Steamworks settings or sync
+any files.
 
 ### SteamPipe build scripts (`check-scripts`, `--scripts`)
 
@@ -321,7 +373,10 @@ python3 steam_release_doctor.py check build/windows \
   search/list row, home carousel, sale card, library grid, recently
   played, and library detail (hero with logo overlay and safe-area
   guide). These are approximations, not Steam's exact layout. The
-  report therefore contains your original artwork; treat it
+  screenshot thumbnails switch the featured screenshot (up to five),
+  the library detail offers five logo positions and a safe-area toggle,
+  and a present Page Background is applied behind the store page top.
+  The report therefore contains your original artwork; treat it
   accordingly when sharing.
 - `--output FILE` writes the report to `FILE` in any output format. If the
   file cannot be written, the tool exits with code 2.
@@ -351,8 +406,8 @@ Version 1.0.0 declares a stable interface for the 1.x series:
 - New checks and new options may be added in minor releases.
 - If the severity of an existing check ever changes, the change will be
   called out explicitly in the CHANGELOG.
-- Check code ranges: build folder SRD001-SRD063, SteamPipe scripts
-  SRD100-SRD147 (including the baseline code SRD140), 111 check codes
+- Check code ranges: build folder SRD001-SRD086, SteamPipe scripts
+  SRD100-SRD147 (including the baseline code SRD140), 134 check codes
   in total. Platform conditionals such as `[$WIN32]` cannot be
   evaluated locally, so conditional entries are reported as
   SRD147 info and are not treated as unconditional.

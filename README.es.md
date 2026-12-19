@@ -48,6 +48,8 @@ Opciones de `check`:
 | `--assets DIR` | Revisa también las imágenes de tienda/biblioteca en `DIR` (tamaños abajo) |
 | `--ai-disclosure FILE` | Comprueba que exista un borrador de divulgación de IA |
 | `--require-ai-disclosure` | Trata la falta del borrador de divulgación de IA como error |
+| `--store-copy FILE` | Revisa un borrador de texto de la tienda (ver abajo) |
+| `--cloud-config FILE` | Revisa un borrador de configuración de Steam Cloud (ver abajo) |
 | `--config FILE` | Lee los ajustes de un archivo de configuración (ver `init-config`) |
 | `--format text\|json\|github\|sarif\|html` | Formato de salida (por defecto `text`) |
 | `--fail-on error\|warning\|never` | Gravedad mínima que hace que el código de salida sea 1 |
@@ -67,7 +69,7 @@ Opciones de `check`:
 y pasar de vuelta con `--config`. Las claves de configuración son `ignore`,
 `expect_exe`, `max_file_mb`, `max_total_mb`, `require_steam_api`, `fail_on`,
 `assets`, `ai_disclosure`, `require_ai_disclosure`, `scripts`,
-`scan_content` y `duplicates`. Las rutas relativas de un archivo de
+`store_copy`, `cloud_config`, `scan_content` y `duplicates`. Las rutas relativas de un archivo de
 configuración se resuelven respecto a la carpeta de ese archivo, y las
 opciones de la línea de comandos tienen prioridad sobre los valores de
 configuración. `check-scripts` también acepta `--config` (se aplican las
@@ -106,6 +108,13 @@ de archivos.
   de importaciones PE): error si la DLL no está en ninguna parte de la build,
   y advertencia si solo está en una carpeta distinta de la del ejecutable
   (problema de la ruta de búsqueda del cargador).
+- Paquetes redistribuibles que implican tus importaciones (SRD086,
+  información, un hallazgo por paquete y arquitectura): VC++ 2005-2022,
+  DirectX June 2010, .NET Framework y .NET moderno. Las DLL
+  redistribuibles no incluidas se informan aquí en lugar de como errores
+  de DLL ausente, porque declarar el paquete en la pestaña
+  Redistributables de Steamworks también lo resuelve; las copias
+  incluidas y los instaladores incluidos se anotan.
 - Símbolos de depuración y carpetas de Unity `*_DoNotShip` /
   `*_BackUpThisFolder_ButDontShipItWithYourGame`.
 - DLL CRT de depuración como `MSVCP*D.dll`, `VCRUNTIME*D.dll` y
@@ -182,6 +191,16 @@ presentes, así que su ausencia no es un error: Page Background
 tamaño incorrecto es un error (SRD026); un App Icon que no sea JPG es
 una advertencia (SRD032).
 
+Los iconos de logros de la misma carpeta también se revisan solo si están
+presentes (una subcarpeta `achievements/`, o nombres de archivo que
+terminan en `_ACHIEVED` / `_UNACHIEVED`); si no hay iconos, no se informa
+de nada. Las parejas que no coinciden son SRD072, el recuento es SRD073
+(información resumida, advertencia por encima de 100 logros y error por
+encima de 5.000), la reutilización de iconos idénticos byte a byte es
+SRD074, y el formato, los iconos no cuadrados o de menos de 64 px son
+advertencias SRD075 (con orientación de tamaño como información); los
+iconos dañados reutilizan SRD032.
+
 ### Divulgación de IA (`--ai-disclosure`)
 
 La encuesta de contenido (Content Survey) de Steam pregunta si tu juego
@@ -189,6 +208,43 @@ contiene contenido de IA Pre-Generated (creado con herramientas de IA durante
 el desarrollo y distribuido con el juego) o Live-Generated (creado por IA
 mientras el juego se ejecuta). Esta herramienta solo comprueba que hayas
 preparado un archivo borrador que lo describa; no envía la encuesta por ti.
+
+### Texto de la tienda (`--store-copy`)
+
+`--store-copy FILE` revisa un borrador de texto de la página de la
+tienda (SRD064-SRD071). Usa secciones con etiqueta (`Name`,
+`Short description`, `About`, `Tags`, `Support`; también funcionan las
+etiquetas en coreano y los encabezados Markdown, y el texto sin etiqueta
+cuenta como `About`). Un archivo ausente, ilegible o vacío es un error
+(SRD064); el resto son advertencias: marcadores TODO/TBD (SRD065),
+expresiones de precio o descuento (SRD066), expresiones de fecha o
+lanzamiento (SRD067), enlaces o datos de contacto en la descripción y
+una sección de soporte sin contacto (SRD068), etiquetas ausentes,
+insuficientes, excesivas o duplicadas (SRD069), descripción corta
+ausente o demasiado larga, marcado o falta de `About` (SRD070), y falta
+del nombre del juego o de texto en inglés (SRD071). Son heurísticas, así
+que los precios dentro del juego o las fechas de la historia pueden ser
+falsos positivos; suprime los casos confirmados con una línea base.
+
+Las secciones de divulgación (`EULA`, `Third-party account`, `DRM`,
+`Anti-cheat`, `Legal lines`; también funcionan las etiquetas en coreano)
+también se revisan (SRD082-SRD085): divulgaciones sin decidir
+(información si faltan todas, advertencia si faltan algunas), un EULA
+que es solo un enlace o muy corto o se menciona en las líneas legales,
+una cuenta de terceros sin nombre de proveedor, y DRM o anti-cheat sin
+nombre de servicio. Si la build contiene archivos anti-cheat/DRM o un
+`EULA*.txt` mientras el borrador dice `none`, esa contradicción es una
+advertencia.
+
+### Steam Cloud (`--cloud-config`)
+
+`--cloud-config FILE` revisa un borrador de configuración de Steam Cloud
+en JSON (SRD076-SRD081; clave de configuración `cloud_config`). Cubre un
+borrador ausente, ilegible o no válido (SRD076), la cuota de bytes y el
+máximo de archivos (SRD077), las rutas raíz y subdirectorios (SRD078),
+los patrones de archivo (SRD079), las restricciones de SO y las
+sustituciones de raíz (SRD080), y los archivos de guardado esperados
+(SRD081). No lee tus ajustes de Steamworks ni sincroniza ningún archivo.
 
 ### Scripts de build de SteamPipe (`check-scripts`, `--scripts`)
 
@@ -350,8 +406,12 @@ python3 steam_release_doctor.py check build/windows \
   tienda, fila de búsqueda/lista, carrusel principal, tarjeta de
   oferta, cuadrícula de biblioteca, jugado recientemente y detalle de
   biblioteca (hero con logo superpuesto y guía de zona segura). Son
-  aproximaciones, no la disposición exacta de Steam. El informe
-  contiene por tanto tu arte original; tenlo en cuenta al compartirlo.
+  aproximaciones, no la disposición exacta de Steam. Las miniaturas
+  cambian la captura destacada (hasta cinco), el detalle de biblioteca
+  ofrece cinco posiciones del logo y un interruptor de zona segura, y un
+  Page Background presente se aplica tras la parte superior de la tienda.
+  El informe contiene por tanto tu arte original; tenlo en cuenta al
+  compartirlo.
 - `--output FILE` escribe el informe en `FILE` en cualquier formato de
   salida. Si no se puede escribir el archivo, la herramienta termina con
   código de salida 2.
@@ -383,9 +443,9 @@ La versión 1.0.0 declara una interfaz estable para la serie 1.x:
   menores.
 - Si la severidad de una comprobación existente cambia, el cambio se
   indicará explícitamente en el CHANGELOG.
-- Rangos de códigos de comprobación: carpeta de build SRD001-SRD063,
+- Rangos de códigos de comprobación: carpeta de build SRD001-SRD086,
   scripts de SteamPipe SRD100-SRD147 (incluido el código de línea base
-  SRD140), 111 códigos de comprobación en total. Las condiciones de
+  SRD140), 134 códigos de comprobación en total. Las condiciones de
   plataforma como `[$WIN32]` no se pueden evaluar localmente, así que
   las entradas condicionales se informan como SRD147 info y no se
   tratan como incondicionales.

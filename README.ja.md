@@ -48,6 +48,8 @@ steam-release-doctor --version
 | `--assets DIR` | `DIR` 内のストア／ライブラリ画像も検査（下記のサイズ参照） |
 | `--ai-disclosure FILE` | AI 開示ドラフトファイルが準備できているか検査 |
 | `--require-ai-disclosure` | AI 開示ドラフトがない場合をエラーにする |
+| `--store-copy FILE` | ストア文案ドラフトファイルを検査（下記参照） |
+| `--cloud-config FILE` | Steam Cloud 設定ドラフトファイルを検査（下記参照） |
 | `--config FILE` | 設定ファイルから設定を読む（`init-config` 参照） |
 | `--format text\|json\|github\|sarif\|html` | 出力形式（デフォルト `text`） |
 | `--fail-on error\|warning\|never` | 終了コード 1 になる最小の重大度 |
@@ -66,7 +68,8 @@ steam-release-doctor --version
 `init-config [path]` は、編集して `--config` で渡せる設定テンプレートを
 書き出します。設定キーは `ignore`、`expect_exe`、`max_file_mb`、
 `max_total_mb`、`require_steam_api`、`fail_on`、`assets`、`ai_disclosure`、
-`require_ai_disclosure`、`scripts`、`scan_content`、`duplicates` です。
+`require_ai_disclosure`、`store_copy`, `cloud_config`、`scripts`、`scan_content`、
+`duplicates` です。
 設定ファイル内の相対パスは設定ファイルのあるフォルダーを基準に解決され、
 コマンドラインオプションが設定値より優先されます。`check-scripts` も
 `--config` を受け付けます（`scan_content` と `fail_on` キーが適用されます）。
@@ -102,6 +105,12 @@ steam-release-doctor --version
 - Windows 実行ファイルがインポートする（PE インポートテーブル）非システム
   DLL：ビルド内のどこにもなければエラー、実行ファイルとは別のフォルダーに
   のみ存在する場合は警告（ローダーの検索パスの問題）です。
+- インポートから推定される再配布パッケージ（SRD086、情報、パッケージと
+  アーキテクチャごとに 1 件）: VC++ 2005-2022、DirectX June 2010、
+  .NET Framework、モダン .NET。同梱されていない再配布 DLL は欠落エラー
+  ではなくここで報告します。Steamworks の Redistributables タブで
+  パッケージを宣言しても解決するためです。同梱コピーと同梱インストーラーも
+  記載します。
 - デバッグシンボルと Unity の `*_DoNotShip` /
   `*_BackUpThisFolder_ButDontShipItWithYourGame` フォルダー。
 - 同梱またはインポートされる `MSVCP*D.dll`、`VCRUNTIME*D.dll`、
@@ -170,6 +179,13 @@ PNG、JPG、GIF、WEBP、MP4、WEBM）、推奨の横幅 1170px 未満または
 1920×622。存在するのにサイズが違う場合はエラー（SRD026）、JPG でない
 App Icon は警告（SRD032）です。
 
+同じフォルダーの実績アイコンも、存在する場合のみ検査します
+（`achievements/` サブフォルダー、または `_ACHIEVED` / `_UNACHIEVED` で
+終わるファイル名）。アイコンがなければ何も報告しません。ペアの不一致は
+SRD072、個数は SRD073（要約情報、100 個超で警告、5,000 個超でエラー）、
+バイト単位で同一のアイコン再利用は SRD074、形式・非正方形・64px 未満は
+SRD075 警告（サイズ案内は情報）で、破損アイコンは SRD032 を再利用します。
+
 ### AI 開示（`--ai-disclosure`）
 
 Steam のコンテンツアンケート（Content Survey）では、ゲームに
@@ -178,6 +194,38 @@ Pre-Generated AI コンテンツ（開発中に AI ツールで作られ、ゲ�
 AI が生成するコンテンツ）が含まれるかを尋ねられます。本ツールは、それを
 説明する開示ドラフトファイルが準備できているかだけを検査し、アンケートを
 代わりに提出することはありません。
+
+### ストア文案（`--store-copy`）
+
+`--store-copy FILE` はストア文案ドラフトを検査します（SRD064-SRD071）。
+ラベル付きセクション（`Name`、`Short description`、`About`、`Tags`、
+`Support`）を使ってください。韓国語ラベルと Markdown 見出しも使え、
+ラベルのない本文は `About` として扱います。ファイルがない、読めない、
+空の場合はエラー（SRD064）で、その他は警告です: TODO/TBD
+プレースホルダー（SRD065）、価格・割引表現（SRD066）、日付・リリース
+表現（SRD067）、説明欄のリンク・連絡先と連絡先のないサポート欄
+（SRD068）、タグの欠如・不足・過多・重複（SRD069）、短い説明の
+欠如・長すぎ・マークアップ・`About` の欠如（SRD070）、ゲーム名の欠如・
+英語文案の欠如（SRD071）。ヒューリスティックのため、ゲーム内価格や
+物語上の日付は誤検出の可能性があります。確認済みの場合はベースラインで
+抑制してください。
+
+開示セクション（`EULA`、`Third-party account`、`DRM`、`Anti-cheat`、
+`Legal lines`。韓国語ラベルも使えます）も検査します（SRD082-SRD085）:
+未決定の開示（すべてなければ情報、一部だけなければ警告）、リンクのみ・
+短すぎる・法的表記に言及された EULA、提供者名のないサードパーティ
+アカウント、サービス名のない DRM・アンチチート。ビルドにアンチチート・
+DRM ファイルや `EULA*.txt` があるのにドラフトが `none` と言う場合、その
+矛盾を警告します。
+
+### Steam Cloud (`--cloud-config`)
+
+`--cloud-config FILE` は JSON 形式の Steam Cloud 設定ドラフトを検査します
+（SRD076-SRD081、設定キー `cloud_config`）。ファイルの欠如・読み取り
+不可・形式エラー（SRD076）、容量と最大ファイル数（SRD077）、ルートパスと
+サブフォルダー（SRD078）、ファイルパターン（SRD079）、OS 制限とルート
+オーバーライド（SRD080）、想定セーブファイル（SRD081）を見ます。
+Steamworks 設定を読んだりファイルを同期したりはしません。
 
 ### SteamPipe ビルドスクリプト（`check-scripts`、`--scripts`）
 
@@ -329,7 +377,10 @@ python3 steam_release_doctor.py check build/windows \
   表示します：ストアページ上部、検索／リスト行、ホームカルーセル、
   セールカード、ライブラリグリッド、最近プレイ、ライブラリ詳細
   （Hero に Logo を重ね、安全領域も表示）。Steam の正確な配置とは
-  異なる場合がある近似表示です。レポートには元のアートワークが
+  異なる場合がある近似表示です。スクリーンショットのサムネイルで代表
+  画像を切り替え（最大 5 枚）、ライブラリ詳細ではロゴ位置 5 種と安全
+  領域の表示切替を選べ、Page Background があればストアページ上部の
+  背景に適用されます。レポートには元のアートワークが
   含まれるため、共有時は注意してください。
 - `--output FILE` は、どの出力形式でもレポートを `FILE` に書き出します。
   ファイルに書き込めない場合は終了コード 2 で終わります。
@@ -359,9 +410,9 @@ python3 steam_release_doctor.py check build/windows \
 - 新しい検査や新しいオプションはマイナーリリースで追加されることが
   あります。
 - 既存の検査の重大度が変わる場合は、CHANGELOG に明記します。
-- 検査コードの範囲: ビルドフォルダー SRD001-SRD063、SteamPipe
+- 検査コードの範囲: ビルドフォルダー SRD001-SRD086、SteamPipe
   スクリプト SRD100-SRD147（ベースラインコード SRD140 を含む）、
-  検査コードは合計 111 種類。`[$WIN32]` のようなプラットフォーム
+  検査コードは合計 134 種類。`[$WIN32]` のようなプラットフォーム
   条件はローカルでは評価できないため、条件付き項目は SRD147 info
   として報告し、無条件に適用されるものとしては扱いません。
 - JSON 出力キー: トップレベルは `tool`、`version`、`build_dir`、

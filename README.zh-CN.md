@@ -45,6 +45,8 @@ steam-release-doctor --version
 | `--assets DIR` | 同时检查 `DIR` 中的商店/库图片（尺寸见下） |
 | `--ai-disclosure FILE` | 检查 AI 披露草稿文件是否已准备 |
 | `--require-ai-disclosure` | 缺少 AI 披露草稿时视为错误 |
+| `--store-copy FILE` | 检查商店文案草稿文件（见下） |
+| `--cloud-config FILE` | 检查 Steam Cloud 配置草稿文件（见下） |
 | `--config FILE` | 从配置文件读取设置（见 `init-config`） |
 | `--format text\|json\|github\|sarif\|html` | 输出格式（默认 `text`） |
 | `--fail-on error\|warning\|never` | 使退出码为 1 的最低严重程度 |
@@ -63,7 +65,8 @@ steam-release-doctor --version
 `init-config [path]` 会写出一个配置模板，可编辑后通过 `--config` 传回。
 配置键包括 `ignore`、`expect_exe`、`max_file_mb`、`max_total_mb`、
 `require_steam_api`、`fail_on`、`assets`、`ai_disclosure`、
-`require_ai_disclosure`、`scripts`、`scan_content` 和 `duplicates`。
+`require_ai_disclosure`、`store_copy`, `cloud_config`、`scripts`、`scan_content` 和
+`duplicates`。
 配置文件中的相对路径以配置文件所在文件夹为基准解析，命令行选项优先于
 配置值。`check-scripts` 也接受 `--config`（应用 `scan_content` 和
 `fail_on` 键）。配置文件中启用的布尔键也可以通过
@@ -95,6 +98,11 @@ steam-release-doctor --version
 - Windows 可执行文件导入的（PE 导入表）非系统 DLL：如果构建中完全没有，
   为错误；如果只存在于与可执行文件不同的文件夹中，为警告（加载器搜索
   路径问题）。
+- 由导入 DLL 推断的再分发包（SRD086，信息，每个包和架构一条）：
+  VC++ 2005-2022、DirectX June 2010、.NET Framework 和现代 .NET。
+  未随包提供的再分发 DLL 在此报告，而不是作为缺失 DLL 错误，因为在
+  Steamworks 的 Redistributables 选项卡中声明该包也能解决。随包副本和
+  随包安装程序会一并注明。
 - 调试符号，以及 Unity 的 `*_DoNotShip` /
   `*_BackUpThisFolder_ButDontShipItWithYourGame` 文件夹。
 - 随包提供或被导入的调试 CRT DLL，例如 `MSVCP*D.dll`、
@@ -154,12 +162,46 @@ Page Background 1438×810、Bundle Header 707×232、App Icon 184×184 JPG、
 Event Cover 800×450、Event Header 1920×622。存在但尺寸不正确为错误
 （SRD026）；非 JPG 的 App Icon 为警告（SRD032）。
 
+同一文件夹中的成就图标也仅在存在时检查（`achievements/` 子文件夹，或以
+`_ACHIEVED` / `_UNACHIEVED` 结尾的文件名）；没有图标时不报告任何内容。
+配对不一致为 SRD072，数量为 SRD073（摘要信息，超过 100 个为警告，
+超过 5,000 个为错误），字节完全相同的图标复用为 SRD074，格式、
+非正方形或小于 64px 为 SRD075 警告（尺寸建议为信息）；损坏的图标
+复用 SRD032。
+
 ### AI 披露（`--ai-disclosure`）
 
 Steam 的内容调查（Content Survey）会询问游戏中是否包含 Pre-Generated
 AI 内容（开发期间用 AI 工具制作并随游戏发布的内容）或 Live-Generated
 AI 内容（游戏运行时由 AI 生成的内容）。本工具只检查你是否准备了说明
 这些内容的披露草稿文件，不会替你提交调查。
+
+### 商店文案（`--store-copy`）
+
+`--store-copy FILE` 检查商店文案草稿（SRD064-SRD071）。请使用带标签的
+章节（`Name`、`Short description`、`About`、`Tags`、`Support`）；
+也支持韩语标签和 Markdown 标题，无标签正文视为 `About`。文件缺失、
+无法读取或为空是错误（SRD064），其余为警告：TODO/TBD 占位符
+（SRD065）、价格或折扣表达（SRD066）、日期或发布表达（SRD067）、
+描述中的链接或联系方式以及没有联系方式的支持章节（SRD068）、标签
+缺失、过少、过多或重复（SRD069）、短描述缺失或过长、标记或缺少
+`About`（SRD070）、缺少游戏名称或没有英文文案（SRD071）。这些是
+启发式检查，游戏内价格或剧情日期可能误报；确认无误后可用基线抑制。
+
+披露章节（`EULA`、`Third-party account`、`DRM`、`Anti-cheat`、
+`Legal lines`；也支持韩语标签）也会检查（SRD082-SRD085）：未决定的
+披露（全部缺失为信息，部分缺失为警告）、只有链接或过短或在法律行中
+提及的 EULA、没有提供者名称的第三方账号、没有服务名称的 DRM 或
+反作弊。如果构建中含有反作弊/DRM 文件或 `EULA*.txt`，而草稿却写
+`none`，该矛盾会发出警告。
+
+### Steam Cloud (`--cloud-config`)
+
+`--cloud-config FILE` 检查 JSON 格式的 Steam Cloud 配置草稿
+（SRD076-SRD081；配置键 `cloud_config`）。包括文件缺失、无法读取或
+格式错误（SRD076）、字节配额和最大文件数（SRD077）、根路径和子目录
+（SRD078）、文件模式（SRD079）、OS 限制和根覆盖（SRD080），以及预期
+存档文件（SRD081）。它不会读取 Steamworks 设置，也不会同步任何文件。
 
 ### SteamPipe 构建脚本（`check-scripts`、`--scripts`）
 
@@ -287,7 +329,9 @@ python3 steam_release_doctor.py check build/windows \
   的资产会说明原因。报告还会使用每个槽位的代表图片显示七种近似的
   商店／库模拟画面：商店页面顶部、搜索／列表行、主页轮播、促销卡片、
   库网格、最近游玩，以及库详情（Hero 上叠加 Logo，并显示安全区域）。
-  这些只是近似效果，可能与 Steam 的实际布局不同。报告因此包含原始
+  这些只是近似效果，可能与 Steam 的实际布局不同。截图缩略图可切换
+  主截图（最多 5 张），库详情提供五种徽标位置和安全区域开关；存在
+  Page Background 时会将其用作商店页面顶部的背景。报告因此包含原始
   美术资源，分享时请注意。
 - `--output FILE` 可将任意输出格式的报告写入 `FILE`。如果无法写入
   文件，工具以退出码 2 结束。
@@ -316,8 +360,8 @@ python3 steam_release_doctor.py check build/windows \
   更改。
 - 新的检查和新的选项可以在次版本中添加。
 - 如果现有检查的严重程度发生变化，将在 CHANGELOG 中明确说明。
-- 检查代码范围：构建文件夹 SRD001-SRD063，SteamPipe 脚本
-  SRD100-SRD147（包括基线代码 SRD140），检查代码共 111 种。
+- 检查代码范围：构建文件夹 SRD001-SRD086，SteamPipe 脚本
+  SRD100-SRD147（包括基线代码 SRD140），检查代码共 134 种。
   `[$WIN32]` 之类的平台条件无法在本地求值，因此条件项会以
   SRD147 info 报告，不会被当作无条件适用。
 - JSON 输出键：顶层为 `tool`、`version`、`build_dir`、`summary`、

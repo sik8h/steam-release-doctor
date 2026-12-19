@@ -33,7 +33,7 @@ from functools import lru_cache
 from pathlib import Path
 from urllib.parse import quote
 
-__version__ = "1.5.0"
+__version__ = "1.6.0"
 TOOL = "steam-release-doctor"
 
 MIB = 1024 * 1024
@@ -135,6 +135,8 @@ DEFAULTS = {
     "assets": None,
     "ai_disclosure": None,
     "require_ai_disclosure": False,
+    "store_copy": None,
+    "cloud_config": None,
     "scripts": None,
     "scan_content": False,
     "duplicates": False,
@@ -150,12 +152,15 @@ CONFIG_TEMPLATE = {
     "assets": None,
     "ai_disclosure": None,
     "require_ai_disclosure": False,
+    "store_copy": None,
+    "cloud_config": None,
     "scripts": None,
     "scan_content": False,
     "duplicates": False,
 }
 
-CONFIG_PATH_KEYS = ("assets", "ai_disclosure", "scripts")
+CONFIG_PATH_KEYS = ("assets", "ai_disclosure", "scripts",
+                    "store_copy", "cloud_config")
 CONFIG_BOOL_KEYS = (
     "require_steam_api",
     "require_ai_disclosure",
@@ -1899,6 +1904,136 @@ def _check_steam_api(report, cfg, executables, steam_libs):
                    "executable's architecture.")
 
 
+# ---------------------------------------------------------------------------
+# Redistributable package estimation (SRD086)
+#
+# Some missing DLLs are not game files at all: they come from a
+# runtime package Steam can install for the player (Steamworks >
+# Installation > Redistributables), from DLLs bundled beside the
+# executable, or from an InstallScript.  Whether the package is
+# declared in App Admin cannot be seen locally, so an unbundled
+# redistributable DLL is reported once per package and architecture
+# as information instead of as a missing-DLL error per import.
+# A bundled copy of the wrong architecture, or a corrupt bundled
+# copy in a loader-searched folder, still earns the existing
+# SRD005 / SRD006 error: the app-local copy shadows any installed
+# package, so declaring the package would not fix it.
+
+_VC_GENERATIONS = {
+    80: "2005", 90: "2008", 100: "2010", 110: "2012",
+    120: "2013", 140: "2015-2022",
+}
+_VC_DLL_RE = re.compile(
+    r"^(?:msvcr|msvcp|concrt|vcomp|atl|mfc|mfcm)(\d{2,3})"
+    r"(?:u|_1|_2|_atomic_wait|_codecvt_ids|_clr0400|_threads)?\.dll$")
+_VCRUNTIME_RE = re.compile(r"^vcruntime140(?:_1|_threads)?\.dll$")
+# DirectX End-User Runtimes (June 2010) libraries.  The Windows
+# inbox DirectX DLLs (d3d11, dxgi, xinput1_4, xaudio2_8/9, ...)
+# are in SYSTEM_DLLS and never reach this table.  d3dcompiler_47
+# is deliberately absent: it is inbox since Windows 8.1 and is
+# not part of the June 2010 package, so it keeps the plain
+# missing-DLL judgement.
+_DIRECTX_DLL_RE = re.compile(
+    r"^(?:d3dx9_(?:2[4-9]|3\d|4[0-3])|d3dx10_\d+|d3dx11_43"
+    r"|d3dcompiler_(?:3[3-9]|4[0-3])|xinput1_[123]"
+    r"|xaudio2_[0-7]|x3daudio1_\d+|xactengine\d+_\d+"
+    r"|d3dcsx_43)\.dll$")
+_REDISTRIBUTABLE_ARCH = {0x8664: "x64", 0x014C: "x86", 0xAA64: "ARM64"}
+# Shipped installer filenames that suggest the package may be
+# installed by an InstallScript.  Presence alone does not prove
+# the script runs it, so it only annotates the finding.
+_REDISTRIBUTABLE_INSTALLER_RES = {
+    "vc": re.compile(r"^vc_?redist.*\.(?:exe|msi)$"),
+    "directx": re.compile(r"^dxsetup\.exe$"),
+    "dotnet_framework": re.compile(
+        r"^(?:dotnetfx.*|ndp\d.*)\.(?:exe|msi)$"),
+    "dotnet": re.compile(
+        r"^(?:dotnet-runtime-.*|windowsdesktop-runtime-.*)"
+        r"\.(?:exe|msi)$"),
+}
+
+
+def _redistributable_package(base):
+    """(kind, generation) for a redistributable DLL basename.
+
+    Kinds are "vc", "directx" and "dotnet" (the modern .NET host
+    resolver).  .NET Framework is handled by the caller: its
+    mscoree.dll import is a Windows system DLL, so it never
+    reaches the missing-DLL path this table serves.
+    """
+    match = _VC_DLL_RE.match(base)
+    if match and int(match.group(1)) in _VC_GENERATIONS:
+        return ("vc", _VC_GENERATIONS[int(match.group(1))])
+    if _VCRUNTIME_RE.match(base):
+        return ("vc", _VC_GENERATIONS[140])
+    if _DIRECTX_DLL_RE.match(base):
+        return ("directx", "June 2010")
+    if base == "hostfxr.dll":
+        return ("dotnet", None)
+    return None
+
+
+def _redistributable_label(kind, generation, machine):
+    arch = _REDISTRIBUTABLE_ARCH.get(
+        machine, arch_label("pe", machine) if machine else None)
+    suffix = " (%s)" % arch if arch else ""
+    if kind == "vc":
+        return ("Microsoft Visual C++ %s Redistributable%s"
+                % (generation, suffix))
+    if kind == "directx":
+        return "DirectX End-User Runtimes (%s)%s" % (generation, suffix)
+    if kind == "dotnet_framework":
+        version = generation or "version unknown"
+        return "Microsoft .NET Framework %s%s" % (version, suffix)
+    if kind == "dotnet":
+        # generation is (framework name, version) from a
+        # runtimeconfig, or None for a bare hostfxr import.
+        if generation:
+            name, version = generation
+            short = ".".join(version.split(".")[:2]) if version else ""
+            label = ".NET %s runtime" % short if short else ".NET runtime"
+            return "%s (%s)%s" % (label, name, suffix)
+        return ".NET runtime (version unknown)%s" % suffix
+    return kind + suffix
+
+
+def _read_small_text(entry, cap=1024 * 1024):
+    if entry.in_flagged_dir or entry.size > cap \
+            or not _is_regular_file(entry.abspath):
+        return None
+    try:
+        with open(entry.abspath, "rb") as fh:
+            raw = fh.read(cap + 1)
+    except OSError:
+        return None
+    if len(raw) > cap:
+        return None
+    if b"\x00" in raw[:512]:
+        return raw.decode("utf-16", "ignore")
+    return raw.decode("utf-8", "ignore")
+
+
+def _dotnet_framework_version(entries):
+    """Version from an *.exe.config supportedRuntime SKU, or None.
+
+    The mscoree.dll import alone cannot distinguish .NET
+    Framework 3.5 from 4.8; the config SKU is the local evidence.
+    Conflicting SKUs report as unknown rather than guessing.
+    """
+    versions = set()
+    for entry in entries:
+        if not entry.name.lower().endswith(".exe.config"):
+            continue
+        text = _read_small_text(entry, cap=256 * 1024)
+        if not text:
+            continue
+        for version in re.findall(
+                r"\.NETFramework\s*,\s*Version\s*=\s*v([0-9][0-9.]*)",
+                text, re.IGNORECASE):
+            versions.add(version.rstrip("."))
+    return versions.pop() if len(versions) == 1 else None
+
+
 def _check_dll_dependencies(report, entries, pe_files, executables=()):
     shipped = {}
     for e in entries:
@@ -1909,6 +2044,94 @@ def _check_dll_dependencies(report, entries, pe_files, executables=()):
     # plugin DLL lives in a subfolder.
     exe_dirs = {os.path.dirname(e.rel)
                 for e, kind, _arch in executables if kind == "pe"}
+
+    # Redistributable needs aggregate per (kind, generation,
+    # machine): one SRD086 info per package the player may need,
+    # not one missing-DLL error per imported runtime DLL.
+    redist_needs = {}
+
+    def record_redist(kind, generation, machine, importer_rel,
+                      dll=None, delay=False, evidence=None):
+        # A bare hostfxr import merges into a runtimeconfig
+        # finding for the same architecture when one exists, so
+        # the same .NET runtime is not reported twice.
+        if kind == "dotnet" and generation is None:
+            for key in redist_needs:
+                if key[0] == "dotnet" and key[1] is not None \
+                        and key[2] == machine:
+                    generation = key[1]
+                    break
+        key = (kind, generation, machine)
+        need = redist_needs.setdefault(key, {
+            "dlls": set(), "importers": set(), "evidence": set(),
+            "delay_only": True,
+        })
+        if dll:
+            need["dlls"].add(dll)
+            if not delay:
+                need["delay_only"] = False
+        else:
+            need["delay_only"] = False
+        need["importers"].add(importer_rel)
+        if evidence:
+            need["evidence"].add(evidence)
+
+    # Modern .NET: a framework-dependent runtimeconfig declares
+    # the shared framework the player needs installed.  An
+    # includedFrameworks entry or a bundled coreclr.dll beside it
+    # means the runtime ships with the game (self-contained), so
+    # nothing is reported.  Malformed JSON is left to fail at
+    # launch; it is not guessed at here.
+    shipped_rels = {e.rel.lower() for e in entries
+                    if not e.in_flagged_dir}
+    for entry in entries:
+        if entry.in_flagged_dir \
+                or not entry.name.lower().endswith(
+                    ".runtimeconfig.json"):
+            continue
+        text = _read_small_text(entry)
+        if not text:
+            continue
+        try:
+            config = json.loads(text)
+        except ValueError:
+            continue
+        if not isinstance(config, dict):
+            continue
+        options = config.get("runtimeOptions")
+        if not isinstance(options, dict) \
+                or options.get("includedFrameworks"):
+            continue
+        folder = os.path.dirname(entry.rel)
+        coreclr = (folder + "/coreclr.dll") if folder else "coreclr.dll"
+        if coreclr.lower() in shipped_rels:
+            continue
+        frameworks = []
+        single = options.get("framework")
+        if isinstance(single, dict):
+            frameworks.append(single)
+        many = options.get("frameworks")
+        if isinstance(many, list):
+            frameworks.extend(f for f in many if isinstance(f, dict))
+        # Architecture from a sibling executable when there is one.
+        machine = None
+        for exe_entry, kind, arch in executables:
+            if kind == "pe" and os.path.dirname(exe_entry.rel) == folder:
+                machine = arch
+                break
+        for framework in frameworks:
+            name = framework.get("name")
+            version = framework.get("version")
+            if not isinstance(name, str) or not name:
+                continue
+            if not isinstance(version, str):
+                version = ""
+            record_redist(
+                "dotnet", (name, version), machine, entry.rel,
+                evidence="%s declares framework %s %s"
+                         % (entry.name, name, version or "(no version)"))
+
+    dotnet_framework_version = _dotnet_framework_version(entries)
 
     def copy_state(copy, importer_machine):
         """'match' / 'mismatch' / 'invalid' for a shipped copy."""
@@ -1935,6 +2158,16 @@ def _check_dll_dependencies(report, entries, pe_files, executables=()):
                     "Studio and must not be redistributed. Ship a "
                     "Release build linked against the release "
                     "runtime instead.")
+            return
+        if dll.replace("\\", "/").rsplit("/", 1)[-1].lower() \
+                == "mscoree.dll":
+            # The .NET Framework CLR host.  mscoree.dll itself is
+            # a Windows system DLL, but importing it means the
+            # matching .NET Framework must be installed; Steam
+            # can declare it as a common redistributable.
+            record_redist("dotnet_framework",
+                          dotnet_framework_version, info.machine,
+                          entry.rel, dll="mscoree.dll", delay=delay)
             return
         if is_system_dll(dll):
             return
@@ -2001,7 +2234,25 @@ def _check_dll_dependencies(report, entries, pe_files, executables=()):
                            "them or make sure the game adds that "
                            "folder to the DLL search path."
                            % base)
+                # The matching copy is outside the loader search
+                # path, so the package may still be needed.
+                package = _redistributable_package(base)
+                if package:
+                    record_redist(package[0], package[1],
+                                  info.machine, entry.rel,
+                                  dll=base, delay=delay)
             return
+        if not copies:
+            package = _redistributable_package(base)
+            if package:
+                # No bundled copy: declaring the Steam common
+                # redistributable (or bundling / installing it)
+                # covers this, and the declaration cannot be
+                # seen locally, so this is information, not a
+                # missing-DLL error.
+                record_redist(package[0], package[1], info.machine,
+                              entry.rel, dll=base, delay=delay)
+                return
         mismatched = [c for c, state in states if state == "mismatch"]
         if mismatched:
             report_mismatch(mismatched)
@@ -2028,6 +2279,59 @@ def _check_dll_dependencies(report, entries, pe_files, executables=()):
                 continue
             seen.add(key)
             check_one(entry, info, dll, delay=True)
+
+    installers = [e for e in entries if not e.in_flagged_dir]
+    for (kind, generation, machine), need in sorted(
+            redist_needs.items(),
+            key=lambda item: (_redistributable_label(
+                item[0][0], item[0][1], item[0][2]),
+                sorted(item[1]["importers"]))):
+        label = _redistributable_label(kind, generation, machine)
+        detail = []
+        if need["dlls"]:
+            detail.append("imported %s%s" % (
+                ", ".join(sorted(need["dlls"])),
+                " (delay-loaded)" if need["delay_only"] else ""))
+        detail.extend(sorted(need["evidence"]))
+        message = ("redistributable package may be needed: %s (%s)"
+                   % (label, "; ".join(detail)))
+        installer_re = _REDISTRIBUTABLE_INSTALLER_RES.get(kind)
+        arch_token = _REDISTRIBUTABLE_ARCH.get(machine, "").lower()
+        shipped_installers = []
+        if installer_re:
+            for candidate in installers:
+                low = candidate.name.lower()
+                if not installer_re.match(low):
+                    continue
+                # An installer for another architecture does not
+                # cover this need.
+                named_arch = [token for token in ("x64", "x86", "arm64")
+                              if token in low]
+                if named_arch and arch_token \
+                        and arch_token not in named_arch:
+                    continue
+                shipped_installers.append(candidate.rel)
+        if shipped_installers:
+            message += ("; installer shipped (%s), but whether an "
+                        "InstallScript runs it cannot be verified "
+                        "locally"
+                        % ", ".join(sorted(shipped_installers)))
+        if kind == "dotnet":
+            hint = ("Ship a self-contained build, bundle the "
+                    "runtime beside the executable, or install it "
+                    "from an InstallScript; modern .NET is not "
+                    "covered by the classic Steam common "
+                    "redistributables. If the runtime is already "
+                    "handled, suppress this with a baseline.")
+        else:
+            hint = ("Declare it under Steamworks > Installation > "
+                    "Redistributables, bundle matching DLLs beside "
+                    "the executable, or install it from an "
+                    "InstallScript. The App Admin declaration "
+                    "cannot be verified locally; if it is already "
+                    "declared, suppress this with a baseline.")
+        report.add("SRD086", "info",
+                   sorted(need["importers"])[0], message, hint)
 
 # Duplicate detection is driven by wasted space, not just file
 # size: many copies of a sub-MiB file waste as much depot space as
@@ -2123,6 +2427,16 @@ ALL_ASSET_SPECS.update(OPTIONAL_ASSET_SPECS)
 ICON_ASSET_SLOTS = ("shortcut_icon", "mac_icon")
 ICON_ASSET_SIZES = ((256, 256), (512, 512))
 ICON_EXTS = {".ico", ".icns"}
+# Achievement icons are optional and recognised only by an
+# achievements/ folder or an _ACHIEVED/_UNACHIEVED filename
+# suffix, so ordinary artwork is never swept into the check.
+ACHIEVEMENT_ICON_EXTS = {
+    ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tiff",
+    ".tif", ".avif", ".heic", ".heif", ".svg", ".psd", ".ico",
+    ".icns",
+}
+ACHIEVEMENT_NAME_RE = re.compile(
+    r"^(.+?)[_-](achieved|unachieved)$", re.IGNORECASE)
 # ICNS element types whose stored pixel size is known. ic13/ic14
 # are the @2x variants of the 128/256 slots, so their stored
 # pixels are 256/512. Masks, TOC and version elements are absent
@@ -4156,6 +4470,167 @@ def _check_icon_asset(report, slot, full, rel, ext, size):
         embed=False))
 
 
+def _achievement_icon_name(filename, parent_parts):
+    """(api_name, state) for an achievement icon, or None.
+
+    state is "achieved", "unachieved", or None for an image in
+    an achievements folder whose name carries neither suffix.
+    """
+    ext = os.path.splitext(filename.lower())[1]
+    if ext not in ACHIEVEMENT_ICON_EXTS:
+        return None
+    stem = os.path.splitext(filename)[0]
+    match = ACHIEVEMENT_NAME_RE.match(stem)
+    if match and match.group(1).strip("_- "):
+        return match.group(1).strip("_- "), match.group(2).lower()
+    if any("achievement" in _asset_tokens(part)
+           for part in parent_parts):
+        return stem, None
+    return None
+
+
+def _check_achievement_icon(report, records, api_name, state,
+                            full, rel, ext, size):
+    """Record one achievement icon and check its own spec.
+
+    Pair, count and duplicate checks need the whole set and run
+    in _finish_achievement_icons after the walk.
+    """
+    records.append({
+        "api": api_name,
+        "state": state,
+        "rel": rel,
+        "digest": _file_digest(full),
+    })
+    label = "achievement %s icon" % api_name
+    if ext not in (".png", ".jpg", ".jpeg"):
+        report.add("SRD075", "warning", rel,
+                   "%s format %s is not checked; Steam achievement "
+                   "icons must be PNG or JPG"
+                   % (label, ext or "(no extension)"),
+                   "Re-export the achievement icon as PNG or JPG.")
+        return
+    info = image_info(full)
+    if info is None or info.width <= 0 or info.height <= 0:
+        report.add("SRD032", "warning", rel,
+                   "cannot read %s (corrupt, truncated or "
+                   "unsupported format)" % label,
+                   "Re-export as PNG or JPG and check the file "
+                   "opens in an image viewer.")
+        return
+    ext_format = "png" if ext == ".png" else "jpeg"
+    if info.format not in ("png", "jpeg") \
+            or info.format != ext_format:
+        report.add("SRD075", "warning", rel,
+                   "%s contents are %s under a %s name; Steam "
+                   "achievement icons must be PNG or JPG"
+                   % (label, info.format, ext),
+                   "Rename or re-export so the extension matches "
+                   "the actual PNG/JPG format.")
+    if info.width != info.height or min(info.width,
+                                        info.height) < 64:
+        report.add("SRD075", "warning", rel,
+                   "%s is %dx%d; achievement icons must be "
+                   "square and at least 64x64"
+                   % (label, info.width, info.height),
+                   "Export a square icon, ideally 256x256.")
+    elif info.width < 256:
+        report.add("SRD075", "info", rel,
+                   "%s is %dx%d; 256x256 is recommended"
+                   % (label, info.width, info.height),
+                   "Export at 256x256 so Steam does not have to "
+                   "upscale the icon.")
+    elif info.width > 256:
+        report.add("SRD075", "info", rel,
+                   "%s is %dx%d; Steam displays achievement icons "
+                   "at 256x256 or smaller"
+                   % (label, info.width, info.height),
+                   "256x256 is enough; larger files only add "
+                   "upload size.")
+
+
+def _finish_achievement_icons(report, records):
+    """Pair, count and duplicate checks over the whole set."""
+    if not records:
+        return
+    by_api = {}
+    for record in records:
+        group = by_api.setdefault(record["api"].casefold(), {
+            "api": record["api"], "achieved": [],
+            "unachieved": [], "unknown": []})
+        group[record["state"] or "unknown"].append(record)
+    for group in by_api.values():
+        api_name = group["api"]
+        for record in group["unknown"]:
+            report.add("SRD072", "warning", record["rel"],
+                       "achievement icon name does not say whether "
+                       "it is the achieved or unachieved image",
+                       "Name icons <API_NAME>_ACHIEVED.png and "
+                       "<API_NAME>_UNACHIEVED.png so pairs can be "
+                       "checked.")
+        for state in ("achieved", "unachieved"):
+            copies = group[state]
+            if len(copies) > 1:
+                report.add("SRD072", "warning", copies[0]["rel"],
+                           "achievement %s has %d %s icons: %s"
+                           % (api_name, len(copies), state,
+                              ", ".join(c["rel"] for c in copies)),
+                           "Keep one %s icon per achievement."
+                           % state)
+        if group["achieved"] and not group["unachieved"]:
+            report.add("SRD072", "info",
+                       group["achieved"][0]["rel"],
+                       "achievement %s has no unachieved icon; "
+                       "Steam can generate a greyed version from "
+                       "the achieved icon" % api_name,
+                       "Add %s_UNACHIEVED.png only if the greyed "
+                       "version needs custom artwork." % api_name)
+        elif group["unachieved"] and not group["achieved"]:
+            report.add("SRD072", "warning",
+                       group["unachieved"][0]["rel"],
+                       "achievement %s has an unachieved icon but "
+                       "no achieved icon" % api_name,
+                       "Add %s_ACHIEVED.png; the achieved icon is "
+                       "the one Steam requires." % api_name)
+    count = len(by_api)
+    if count > 5000:
+        report.add("SRD073", "error", "",
+                   "%d achievements; Steam allows at most 5,000"
+                   % count,
+                   "Remove achievements until at most 5,000 "
+                   "remain.")
+    elif count > 100:
+        report.add("SRD073", "warning", "",
+                   "%d achievements; apps that are not yet "
+                   "verified are limited to 100" % count,
+                   "Confirm the app is verified in Steamworks, "
+                   "or trim the list to 100 achievements.")
+    else:
+        report.add("SRD073", "info", "",
+                   "%d achievement icon set(s) checked" % count,
+                   "Folder contents cannot be compared with the "
+                   "achievements registered in Steamworks.")
+    by_digest = {}
+    for record in records:
+        if record["digest"] is not None:
+            by_digest.setdefault(record["digest"],
+                                 []).append(record)
+    for copies in by_digest.values():
+        slots = {(c["api"].casefold(), c["state"])
+                 for c in copies}
+        if len(copies) > 1 and len(slots) > 1:
+            report.add("SRD074", "warning", copies[0]["rel"],
+                       "identical achievement icon used for %s: %s"
+                       % (", ".join(sorted(
+                           "%s %s" % (c["api"],
+                                      c["state"] or "unnamed")
+                           for c in copies)),
+                          ", ".join(c["rel"] for c in copies)),
+                       "Give each achievement its own icon; an "
+                       "unachieved icon identical to the achieved "
+                       "one also defeats the locked look.")
+
+
 def scan_assets(assets_dir, report):
     root = Path(assets_dir)
     found = {slot: [] for slot in
@@ -4166,6 +4641,7 @@ def scan_assets(assets_dir, report):
     screenshot_bytes = 0
     description_gif_bytes = 0
     description_found = False
+    achievement_icons = []
     report.asset_preview = []
 
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
@@ -4173,7 +4649,8 @@ def scan_assets(assets_dir, report):
         for dirname in sorted(dirnames):
             full_dir = Path(dirpath) / dirname
             if os.path.islink(full_dir):
-                if classify_asset(dirname) is not None:
+                if classify_asset(dirname) is not None \
+                        or "achievement" in _asset_tokens(dirname):
                     report.add(
                         "SRD031", "info",
                         full_dir.relative_to(root).as_posix(),
@@ -4251,6 +4728,14 @@ def scan_assets(assets_dir, report):
             parent_parts = [
                 part.lower().replace("-", "_").replace(" ", "_")
                 for part in Path(rel).parts[:-1]]
+            achievement = _achievement_icon_name(filename,
+                                                 parent_parts)
+            if achievement is not None:
+                _check_achievement_icon(
+                    report, achievement_icons, achievement[0],
+                    achievement[1], full, rel, ext,
+                    file_stat.st_size)
+                continue
             if "description" in stem or "description" in parent_parts:
                 description_found = True
                 description_gif_bytes += _check_description_asset(
@@ -4382,6 +4867,7 @@ def scan_assets(assets_dir, report):
                         screenshot_hashes[digest] = rel
             _check_asset_size(report, slot, rel, info)
 
+    _finish_achievement_icons(report, achievement_icons)
     for slot, (want_w, want_h) in ASSET_SPECS.items():
         if not found[slot]:
             report.add("SRD025", "error", "",
@@ -4606,6 +5092,862 @@ def _check_disclosure_declaration(body, path, report):
                    "describes no guardrails against illegal generation",
                    "Steam's Content Survey requires the guardrails to "
                    "be described for live-generated content.")
+
+
+# ---------------------------------------------------------------------------
+# Store-page copy draft check
+# ---------------------------------------------------------------------------
+#
+# The draft is a plain-text / Markdown file with labelled sections, e.g.
+#
+#     Name: Parcel Pickup Simulator
+#     Short description: Collect parcels and grow your route.
+#     About: ...
+#     Tags: Simulation, Management, Indie, Casual, Relaxing
+#     Support: support@example.com
+#
+# Headings ("## Tags") and Korean labels ("태그:") work too.  Unlabelled
+# text before the first label is treated as the About text, so a bare
+# description file still gets the price / date / link checks.  Steam
+# review rejects store copy that states a price, a release date or
+# links/contacts in the description (price and date live in their own
+# fields, support contact in the support field), so those are warnings:
+# the patterns are heuristics and an in-game price or story date can
+# match, in which case the finding can be baselined.
+
+_STORE_COPY_LABELS = {
+    "name": "name", "game name": "name", "title": "name",
+    "게임 이름": "name", "이름": "name", "제목": "name",
+    "short description": "short", "short": "short",
+    "capsule description": "short",
+    "짧은 설명": "short", "짧은 소개": "short",
+    "about": "about", "about this game": "about",
+    "description": "about", "long description": "about",
+    "게임 소개": "about", "설명": "about", "상세 설명": "about",
+    "tags": "tags", "tag": "tags", "태그": "tags",
+    "support": "support", "support contact": "support",
+    "customer support": "support", "contact": "support",
+    "지원": "support", "고객 지원": "support", "문의": "support",
+    "eula": "eula", "end user license agreement": "eula",
+    "최종 사용자 사용권 계약": "eula", "사용권 계약": "eula",
+    "third-party account": "third_party",
+    "third party account": "third_party",
+    "third-party accounts": "third_party",
+    "제3자 계정": "third_party", "타사 계정": "third_party",
+    "drm": "drm", "digital rights management": "drm",
+    "anti-cheat": "anti_cheat", "anti cheat": "anti_cheat",
+    "anticheat": "anti_cheat", "안티치트": "anti_cheat",
+    "legal lines": "legal", "legal": "legal",
+    "법적 고지": "legal", "법률 고지": "legal",
+}
+
+_STORE_COPY_PRICE = re.compile(
+    r"[$€£¥₩]\s?\d[\d,]*(?:\.\d+)?"
+    r"|\b\d[\d,]*(?:\.\d+)?\s*(?:USD|EUR|GBP|JPY|KRW|dollars?|euros?)\b"
+    r"|\d[\d,]*\s*(?:원|달러|유로|엔)(?![가-힣])"
+    r"|\b\d+(?:\.\d+)?\s*%\s*(?:off|discount)\b"
+    r"|\d+(?:\.\d+)?\s*%\s*할인|할인율|세일\s*가격"
+    r"|\bprice\s*[:\-]?\s*[$€£¥₩]?\s?\d",
+    re.IGNORECASE)
+
+_STORE_COPY_DATE = re.compile(
+    r"\b\d{4}[-/.]\d{1,2}[-/.]\d{1,2}\b"
+    r"|\d{4}\s*년\s*\d{1,2}\s*월(?:\s*\d{1,2}\s*일)?"
+    r"|\b(?:January|February|March|April|May|June|July|August|"
+    r"September|October|November|December)\s+\d{1,2}(?:st|nd|rd|th)?"
+    r"(?:,?\s+\d{4})?\b"
+    r"|\b\d{1,2}(?:st|nd|rd|th)?\s+(?:January|February|March|April|"
+    r"May|June|July|August|September|October|November|December)"
+    r"(?:,?\s+\d{4})?\b"
+    r"|\bQ[1-4]\s+\d{4}\b|\b\d{4}\s*Q[1-4]\b"
+    r"|\b(?:coming soon|now available|available now|"
+    r"pre[-\s]?purchase(?:\s+now)?|release date|launch(?:ing)?\s+on)\b"
+    r"|출시\s*예정|출시일|발매일|발매\s*예정|사전\s*구매|곧\s*출시",
+    re.IGNORECASE)
+
+_STORE_COPY_LINK = re.compile(
+    r"https?://\S+|www\.\S+"
+    r"|[\w.+-]+@[\w-]+\.[\w.-]+"
+    r"|discord(?:\.gg|app\.com/invite|\.com/invite)/\S+"
+    r"|\b[\w-]+\.(?:com|net|org|io|gg|kr|co\.kr)\b",
+    re.IGNORECASE)
+
+_STORE_COPY_PLACEHOLDER = re.compile(
+    r"\b(todos?|tbd|placeholder|lorem ipsum|x{3,})\b"
+    r"|<insert[^>]*>|_{4,}|미정", re.IGNORECASE)
+
+SHORT_DESCRIPTION_LIMIT = 300
+STORE_TAGS_MIN = 5
+STORE_TAGS_RECOMMENDED_MAX = 20
+
+
+def _parse_store_copy(text):
+    """Split a store-copy draft into labelled sections.
+
+    Returns a dict section -> text.  Unlabelled leading text is the
+    About section; a repeated label appends to the same section.
+    """
+    sections = {}
+    current = "about"
+    for line in text.splitlines():
+        stripped = line.strip()
+        label = None
+        value = ""
+        heading = re.match(r"#{1,6}\s*(.+?)\s*:?\s*$", stripped)
+        labelled = re.match(r"([^:#]{1,40}?)\s*:\s*(.*)$", stripped)
+        if heading and heading.group(1).strip().lower() \
+                in _STORE_COPY_LABELS:
+            label = _STORE_COPY_LABELS[heading.group(1).strip().lower()]
+        elif labelled and labelled.group(1).strip().lower() \
+                in _STORE_COPY_LABELS:
+            label = _STORE_COPY_LABELS[labelled.group(1).strip().lower()]
+            value = labelled.group(2).strip()
+        if label is not None:
+            current = label
+            if value:
+                sections[current] = (
+                    sections.get(current, "") + "\n" + value).strip()
+            else:
+                sections.setdefault(current, "")
+        elif stripped:
+            sections[current] = (
+                sections.get(current, "") + "\n" + stripped).strip()
+    return sections
+
+
+def _store_copy_match(pattern, sections, names):
+    """First match of pattern across the named sections, or None."""
+    for name in names:
+        match = pattern.search(sections.get(name, ""))
+        if match:
+            return match.group(0)
+    return None
+
+
+_STORE_DISCLOSURE_NONE = re.compile(
+    r"^(?:none|no|n/?a|not applicable|없음|해당\s*없음|해당사항\s*없음)"
+    r"(?:\b|[.\s]|$)", re.IGNORECASE)
+_DISCLOSURE_SECTIONS = (
+    ("eula", "EULA"), ("third_party", "Third-party account"),
+    ("drm", "DRM"), ("anti_cheat", "Anti-cheat"))
+_KNOWN_SERVICES = re.compile(
+    r"easy\s*anti-?cheat|battleye|denuvo|vanguard|nprotect|xigncode|"
+    r"vmprotect|themida|securom|starforce|ea app|origin|ubisoft|"
+    r"epic games|microsoft|xbox|playstation|nintendo|google|apple|"
+    r"discord|twitch|카카오|네이버", re.IGNORECASE)
+_BUILD_DISCLOSURE_FILES = (
+    ("anti_cheat", "SRD085", re.compile(
+        r"easyanticheat|beclient|battleye|vanguard|nprotect|"
+        r"xigncode", re.IGNORECASE)),
+    ("drm", "SRD085", re.compile(
+        r"denuvo|vmprotect|themida|securom|safedisc|starforce",
+        re.IGNORECASE)),
+    ("eula", "SRD083", re.compile(
+        r"(?:^|[/_-])eula[^/]*\.(?:txt|md|pdf|rtf)$", re.IGNORECASE)),
+)
+
+
+def _disclosure_state(sections, name):
+    """'missing', 'none' or 'declared' for a disclosure section."""
+    if name not in sections:
+        return "missing"
+    value = sections[name].strip()
+    if not value:
+        return "missing"
+    if _STORE_DISCLOSURE_NONE.match(value):
+        return "none"
+    return "declared"
+
+
+def _check_disclosures(path, sections, report, build_names):
+    states = {name: _disclosure_state(sections, name)
+              for name, _label in _DISCLOSURE_SECTIONS}
+    missing = [label for name, label in _DISCLOSURE_SECTIONS
+               if states[name] == "missing"]
+    if len(missing) == len(_DISCLOSURE_SECTIONS):
+        report.add("SRD082", "info", str(path),
+                   "store copy decides none of EULA, third-party "
+                   "account, DRM or anti-cheat disclosure",
+                   "Add each section with 'none' or its content; "
+                   "Steamworks asks for all four at review.")
+    elif missing:
+        report.add("SRD082", "warning", str(path),
+                   "store copy disclosure is undecided for: %s"
+                   % ", ".join(missing),
+                   "Add each missing section with 'none' or its "
+                   "content.")
+    # EULA body: Steamworks has a dedicated EULA field, so a URL or
+    # a stub is not a draft of it, and legal lines must not carry it.
+    if states["eula"] == "declared":
+        eula = sections["eula"].strip()
+        if _STORE_COPY_LINK.search(eula) and len(eula) < 200:
+            report.add("SRD083", "warning", str(path),
+                       "EULA section is only a link; Steamworks "
+                       "wants the EULA text itself",
+                       "Paste the full EULA text into the draft.")
+        elif len(eula) < 200:
+            report.add("SRD083", "warning", str(path),
+                       "EULA section is only %d characters, too "
+                       "short to be a full EULA" % len(eula),
+                       "Paste the full EULA text into the draft.")
+    legal = sections.get("legal", "")
+    if re.search(r"\beula\b|사용권|이용약관", legal, re.IGNORECASE):
+        report.add("SRD083", "warning", str(path),
+                   "legal lines mention the EULA; it belongs in "
+                   "the dedicated EULA field, not legal lines",
+                   "Move it to the EULA section.")
+    if states["third_party"] == "declared":
+        value = sections["third_party"].strip()
+        if re.match(r"(?:a\s+)?(?:third[- ]party\s+)?account\b"
+                    r"|제3자\s*계정|타사\s*계정", value,
+                    re.IGNORECASE) and not _KNOWN_SERVICES.search(value):
+            report.add("SRD084", "warning", str(path),
+                       "third-party account disclosure names no "
+                       "provider",
+                       "Name the account provider players must "
+                       "register with.")
+        if not re.search(r"\b(?:all|every|some|optional)\b|"
+                         r"전체|일부|모든|선택", value, re.IGNORECASE):
+            report.add("SRD084", "info", str(path),
+                       "third-party account disclosure does not "
+                       "say whether it applies to all players or "
+                       "only some features",
+                       "State the scope in the draft.")
+    for name, label in (("drm", "DRM"), ("anti_cheat", "anti-cheat")):
+        if states[name] != "declared":
+            continue
+        value = sections[name].strip()
+        generic = re.match(
+            r"(?:drm|anti[- ]?cheat|anticheat|other|기타|안티치트)"
+            r"\b[^A-Za-z가-힣]*$", value, re.IGNORECASE)
+        if generic or (re.match(r"other\b", value, re.IGNORECASE)
+                       and not _KNOWN_SERVICES.search(value)
+                       and not re.search(r"[A-Z][a-z]{2,}", value[5:])):
+            report.add("SRD085", "warning", str(path),
+                       "%s disclosure names no service" % label,
+                       "Name the %s service; 'Other' needs its "
+                       "English service name." % label)
+    # Build contradiction: an explicit 'none' that the shipped files
+    # contradict.  Filename heuristics only, hence warnings.
+    for name, code, pattern in _BUILD_DISCLOSURE_FILES:
+        if states[name] != "none":
+            continue
+        hits = [n for n in build_names if pattern.search(n)]
+        if hits:
+            label = dict(_DISCLOSURE_SECTIONS)[name]
+            report.add(code, "warning", str(path),
+                       "store copy says %s: none but the build "
+                       "ships %s" % (label, hits[0]),
+                       "Disclose it, or remove the file from the "
+                       "build.")
+
+
+def check_store_copy(path, report, build_names=()):
+    if path is None:
+        return
+    draft = Path(path)
+    if not _is_regular_file(draft):
+        report.add("SRD064", "error", str(path),
+                   "store copy file does not exist or is not a "
+                   "regular file",
+                   "Create the draft, or fix the --store-copy path.")
+        return
+    try:
+        raw = draft.read_bytes()
+    except OSError as exc:
+        report.add("SRD064", "error", str(path),
+                   "cannot read store copy file: %s" % exc)
+        return
+    text = _decode_disclosure(raw)
+    if not text.strip(" \t\r\n\ufeff"):
+        report.add("SRD064", "error", str(path),
+                   "store copy file is empty",
+                   "Draft the name, short description, about text "
+                   "and tags, one labelled section each.")
+        return
+    # HTML comments are draft notes, not store copy.
+    body = re.sub(r"<!--.*?-->", " ", text, flags=re.S)
+    sections = _parse_store_copy(body)
+    copy_names = ("name", "short", "about")
+    if _store_copy_match(_STORE_COPY_PLACEHOLDER, sections,
+                         copy_names + ("tags", "support", "eula",
+                                       "third_party", "drm",
+                                       "anti_cheat", "legal")):
+        report.add("SRD065", "warning", str(path),
+                   "store copy still contains TODO/TBD placeholders",
+                   "Finish the draft before submitting the store "
+                   "page for review.")
+    price = _store_copy_match(_STORE_COPY_PRICE, sections, copy_names)
+    if price:
+        report.add("SRD066", "warning", str(path),
+                   "store copy states a price or discount (%r); "
+                   "Steam review rejects prices in the description"
+                   % price[:40],
+                   "Remove it; the price lives in its own field. "
+                   "If this is an in-game price, baseline the finding.")
+    date = _store_copy_match(_STORE_COPY_DATE, sections, copy_names)
+    if date:
+        report.add("SRD067", "warning", str(path),
+                   "store copy states a date or release timing (%r); "
+                   "Steam review rejects dates in the description"
+                   % date[:40],
+                   "Remove it; the release date lives in its own "
+                   "field. If this is a story date, baseline the "
+                   "finding.")
+    link = _store_copy_match(_STORE_COPY_LINK, sections, copy_names)
+    if link:
+        report.add("SRD068", "warning", str(path),
+                   "store copy contains a link or contact (%r) in "
+                   "the description" % link[:60],
+                   "Move support contacts to the Support section / "
+                   "support field; links in the description can fail "
+                   "review.")
+    support = sections.get("support", "")
+    if support and not _STORE_COPY_LINK.search(support):
+        report.add("SRD068", "warning", str(path),
+                   "support section has no email address or URL",
+                   "Give players a reachable support contact.")
+    tags = [tag.strip(" -*•\t") for tag in
+            re.split(r"[,;\n]", sections.get("tags", ""))]
+    tags = [tag for tag in tags if tag]
+    if not tags:
+        report.add("SRD069", "warning", str(path),
+                   "store copy has no Tags section",
+                   "List at least %d tags; tags drive discovery and "
+                   "the similar-games row." % STORE_TAGS_MIN)
+    else:
+        unique = {tag.casefold() for tag in tags}
+        if len(unique) < STORE_TAGS_MIN:
+            report.add("SRD069", "warning", str(path),
+                       "only %d store tag(s); at least %d are "
+                       "expected" % (len(unique), STORE_TAGS_MIN),
+                       "Add tags for genre, features and mood.")
+        if len(unique) > STORE_TAGS_RECOMMENDED_MAX:
+            report.add("SRD069", "warning", str(path),
+                       "%d store tags; more than %d dilutes the "
+                       "strongest signals"
+                       % (len(unique), STORE_TAGS_RECOMMENDED_MAX),
+                       "Keep the %d most accurate tags."
+                       % STORE_TAGS_RECOMMENDED_MAX)
+        if len(unique) != len(tags):
+            report.add("SRD069", "warning", str(path),
+                       "store tags contain duplicates",
+                       "Remove the repeated tags.")
+    short = " ".join(sections.get("short", "").split())
+    if not short:
+        report.add("SRD070", "warning", str(path),
+                   "store copy has no short description",
+                   "Add a 'Short description:' section; it is the "
+                   "text shown beside the capsule on the store page.")
+    else:
+        if len(short) > SHORT_DESCRIPTION_LIMIT:
+            report.add("SRD070", "warning", str(path),
+                       "short description is %d characters, over "
+                       "the %d-character field limit"
+                       % (len(short), SHORT_DESCRIPTION_LIMIT),
+                       "Cut it to %d characters or fewer."
+                       % SHORT_DESCRIPTION_LIMIT)
+        if re.search(r"\[[a-z/][^\]]*\]|<[^>]+>", short):
+            report.add("SRD070", "warning", str(path),
+                       "short description contains markup; the "
+                       "field is plain text",
+                       "Remove BBCode/HTML from the short "
+                       "description.")
+    if not sections.get("about", "").strip():
+        report.add("SRD070", "warning", str(path),
+                   "store copy has no about/description text",
+                   "Add an 'About:' section describing the game.")
+    if not sections.get("name", "").strip():
+        report.add("SRD071", "warning", str(path),
+                   "store copy has no game name",
+                   "Add a 'Name:' section; the name must match the "
+                   "capsule artwork text.")
+    english_source = " ".join(sections.get(name, "")
+                              for name in copy_names)
+    if not re.search(r"[A-Za-z]{3,}", english_source):
+        report.add("SRD071", "warning", str(path),
+                   "store copy has no English name or description",
+                   "Steam requires English store copy; add it even "
+                   "when other languages are localized.")
+    _check_disclosures(path, sections, report, build_names)
+
+
+# ---------------------------------------------------------------------------
+# Steam Cloud draft checks
+# ---------------------------------------------------------------------------
+#
+# Steam Cloud (Auto-Cloud) settings live in the Steamworks App Admin:
+# a per-user byte quota, a per-user file-count cap, root paths (root +
+# subdirectory + file pattern + OS restriction + recursive flag) and
+# root overrides that remap a root on another OS.  None of that is in
+# the build, so --cloud-config takes a JSON draft of the settings the
+# developer intends to type in, for example:
+#
+#     {
+#       "byte_quota_per_user": 104857600,
+#       "max_files_per_user": 100,
+#       "root_paths": [
+#         {"root": "WinAppDataLocalLow", "subdirectory": "MyGame",
+#          "pattern": "*.sav", "os": "All", "recursive": false}
+#       ],
+#       "root_overrides": [
+#         {"original_root": "WinAppDataLocalLow", "os": "Mac",
+#          "new_root": "MacAppSupport", "add_replace_path": "MyGame"}
+#       ],
+#       "expected_files": [{"name": "save1.sav", "max_bytes": 1048576}]
+#     }
+#
+# "app_id" and "shared_cloud_app_id" are optional.  The checks are
+# mechanical: quota arithmetic, the documented root list, pattern
+# shapes that sync machine-local settings or the whole folder, OS
+# restrictions that would lock saves to one platform, and overrides
+# that point at roots no root path declares.  Whether Steamworks
+# accepts the published settings cannot be verified locally.
+
+CLOUD_ROOTS = (
+    "App Install Directory", "SteamCloudDocuments",
+    "WinMyDocuments", "WinAppDataLocal", "WinAppDataLocalLow",
+    "WinAppDataRoaming", "WinSavedGames",
+    "MacHome", "MacAppSupport", "MacDocuments",
+    "LinuxHome", "LinuxXdgDataHome",
+)
+_CLOUD_ROOT_BY_LOWER = {root.lower(): root for root in CLOUD_ROOTS}
+_CLOUD_OS_ALIASES = {
+    "all": "All", "any": "All", "crossplatform": "All",
+    "windows": "Windows", "win": "Windows", "win32": "Windows",
+    "mac": "Mac", "macos": "Mac", "osx": "Mac", "darwin": "Mac",
+    "linux": "Linux",
+}
+_CLOUD_USER_VARIABLES = ("{64BitSteamID}", "{Steam3AccountID}")
+_CLOUD_MACHINE_PATTERNS = (
+    "*.ini", "*.cfg", "*.conf", "*.config", "*.log", "*.tmp",
+    "*.cache", "steam_autocloud.vdf",
+)
+# ISteamRemoteStorage FileWrite refuses a single file over 100 MB;
+# Auto-Cloud files far beyond that also sync slowly enough that
+# Valve's cloud guidance warns about large files generally.
+CLOUD_SINGLE_FILE_WARN_BYTES = 100 * 1000 * 1000
+CLOUD_SINGLE_FILE_LARGE_BYTES = 256 * MIB
+
+
+def _cloud_os(value):
+    """Normalize an OS restriction spelling, or None if unknown."""
+    if value is None:
+        return "All"
+    if not isinstance(value, str):
+        return None
+    key = re.sub(r"[\s_-]+", "", value.strip().lower())
+    return _CLOUD_OS_ALIASES.get(key)
+
+
+def _cloud_root_os(root):
+    if root.startswith("Win"):
+        return "Windows"
+    if root.startswith("Mac"):
+        return "Mac"
+    if root.startswith("Linux"):
+        return "Linux"
+    return "All"
+
+
+def _is_positive_int(value):
+    return isinstance(value, int) and not isinstance(value, bool) \
+        and value > 0
+
+
+def _cloud_subdirectory_problems(value):
+    """Problems with a subdirectory / replace path, as strings."""
+    problems = []
+    if value is None:
+        return problems
+    if not isinstance(value, str):
+        return ["is not a string"]
+    text = value.strip()
+    if not text:
+        return problems
+    if text.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:", text):
+        problems.append("is an absolute path (%r); it must be "
+                        "relative to the root" % text[:60])
+    parts = re.split(r"[/\\]+", text)
+    if ".." in parts:
+        problems.append("contains '..' (%r); it must stay under "
+                        "the root" % text[:60])
+    for variable in re.findall(r"\{[^}]*\}", text):
+        if variable not in _CLOUD_USER_VARIABLES:
+            problems.append(
+                "uses unknown variable %s; only %s are substituted"
+                % (variable, " and ".join(_CLOUD_USER_VARIABLES)))
+    return problems
+
+
+def check_cloud_config(path, report):
+    if path is None:
+        return
+    draft = Path(path)
+    if not _is_regular_file(draft):
+        report.add("SRD076", "error", str(path),
+                   "Steam Cloud draft file does not exist or is "
+                   "not a regular file",
+                   "Create the JSON draft, or fix the "
+                   "--cloud-config path.")
+        return
+    try:
+        raw = draft.read_bytes()
+    except OSError as exc:
+        report.add("SRD076", "error", str(path),
+                   "cannot read Steam Cloud draft file: %s" % exc)
+        return
+    text = _decode_disclosure(raw)
+    if not text.strip(" \t\r\n\ufeff"):
+        report.add("SRD076", "error", str(path),
+                   "Steam Cloud draft file is empty",
+                   "Draft byte_quota_per_user, max_files_per_user "
+                   "and root_paths as JSON.")
+        return
+    try:
+        data = json.loads(text.lstrip("\ufeff"))
+    except RecursionError:
+        report.add("SRD076", "error", str(path),
+                   "Steam Cloud draft is nested too deeply")
+        return
+    except ValueError as exc:
+        report.add("SRD076", "error", str(path),
+                   "Steam Cloud draft is not valid JSON: %s" % exc,
+                   "Fix the JSON syntax; the draft is one object "
+                   "with byte_quota_per_user, max_files_per_user "
+                   "and root_paths.")
+        return
+    if not isinstance(data, dict):
+        report.add("SRD076", "error", str(path),
+                   "Steam Cloud draft must be a JSON object")
+        return
+    known = {"app_id", "byte_quota_per_user", "max_files_per_user",
+             "shared_cloud_app_id", "root_paths", "root_overrides",
+             "expected_files"}
+    unknown = sorted(set(data) - known)
+    if unknown:
+        report.add("SRD076", "warning", str(path),
+                   "Steam Cloud draft has unknown key(s): %s "
+                   "(possible typo)" % ", ".join(unknown),
+                   "Known keys: %s." % ", ".join(sorted(known)))
+    if _STORE_COPY_PLACEHOLDER.search(text):
+        report.add("SRD076", "warning", str(path),
+                   "Steam Cloud draft still contains TODO/TBD "
+                   "placeholders",
+                   "Replace the placeholders with the real quota, "
+                   "roots and patterns before publishing.")
+
+    quota = data.get("byte_quota_per_user")
+    max_files = data.get("max_files_per_user")
+    for key, value in (("byte_quota_per_user", quota),
+                       ("max_files_per_user", max_files)):
+        if not _is_positive_int(value):
+            report.add("SRD077", "error", str(path),
+                       "%s is %r; Steam Cloud needs a positive "
+                       "integer" % (key, value),
+                       "Set %s in the draft (and in App Admin) "
+                       "to the per-user limit you intend." % key)
+    if not _is_positive_int(quota):
+        quota = None
+    if not _is_positive_int(max_files):
+        max_files = None
+
+    app_id = data.get("app_id")
+    shared = data.get("shared_cloud_app_id")
+    if shared is not None:
+        if not _is_positive_int(shared):
+            report.add("SRD080", "warning", str(path),
+                       "shared_cloud_app_id is %r; it must be the "
+                       "positive AppID whose cloud storage is "
+                       "shared" % (shared,))
+        elif _is_positive_int(app_id) and shared == app_id:
+            report.add("SRD080", "warning", str(path),
+                       "shared_cloud_app_id equals app_id (%d); "
+                       "sharing with itself does nothing" % shared,
+                       "Point it at the other app (for example "
+                       "the demo), or remove it.")
+
+    root_paths = data.get("root_paths")
+    declared = {}       # canonical root -> [os restrictions]
+    seen_paths = set()
+    if not isinstance(root_paths, list) or not root_paths:
+        report.add("SRD078", "error", str(path),
+                   "Steam Cloud draft has no root_paths; nothing "
+                   "would sync",
+                   "Add at least one root path (root, "
+                   "subdirectory, pattern).")
+        root_paths = []
+    for index, entry in enumerate(root_paths):
+        where = "root_paths[%d]" % index
+        if not isinstance(entry, dict):
+            report.add("SRD078", "error", str(path),
+                       "%s is not an object" % where)
+            continue
+        extra = sorted(set(entry) - {"root", "subdirectory",
+                                     "pattern", "os", "recursive"})
+        if extra:
+            report.add("SRD076", "warning", str(path),
+                       "%s has unknown key(s): %s (possible typo)"
+                       % (where, ", ".join(extra)))
+        root_value = entry.get("root")
+        root = _CLOUD_ROOT_BY_LOWER.get(
+            root_value.strip().lower()
+            if isinstance(root_value, str) else "")
+        if root is None:
+            report.add("SRD078", "error", str(path),
+                       "%s root is %r; Steam Cloud only offers: %s"
+                       % (where, root_value,
+                          ", ".join(CLOUD_ROOTS)),
+                       "Pick the documented root closest to "
+                       "where the game writes saves.")
+            continue
+        os_value = _cloud_os(entry.get("os"))
+        if os_value is None:
+            report.add("SRD080", "error", str(path),
+                       "%s os is %r; use All, Windows, Mac or Linux"
+                       % (where, entry.get("os")))
+            os_value = "All"
+        declared.setdefault(root, []).append(os_value)
+        root_os = _cloud_root_os(root)
+        if root_os != "All" and os_value not in ("All", root_os):
+            report.add("SRD078", "warning", str(path),
+                       "%s root %s only exists on %s but the OS "
+                       "restriction is %s; nothing would sync"
+                       % (where, root, root_os, os_value),
+                       "Match the restriction to the root, or "
+                       "use All with a root override per OS.")
+        subdirectory = entry.get("subdirectory", "")
+        for problem in _cloud_subdirectory_problems(subdirectory):
+            report.add("SRD078", "error", str(path),
+                       "%s subdirectory %s" % (where, problem))
+        if isinstance(subdirectory, str) and subdirectory.strip() \
+                and not any(variable in subdirectory
+                            for variable in _CLOUD_USER_VARIABLES):
+            report.add("SRD078", "info", str(path),
+                       "%s subdirectory has no per-user variable; "
+                       "accounts sharing one PC would overwrite "
+                       "each other's saves" % where,
+                       "Consider a {64BitSteamID} subdirectory "
+                       "if the game does not separate users "
+                       "itself.")
+        recursive = entry.get("recursive", False)
+        if not isinstance(recursive, bool):
+            report.add("SRD079", "error", str(path),
+                       "%s recursive is %r; it must be true or "
+                       "false" % (where, recursive))
+            recursive = bool(recursive)
+        pattern = entry.get("pattern")
+        if not isinstance(pattern, str) or not pattern.strip():
+            report.add("SRD079", "error", str(path),
+                       "%s has no file pattern; Steam Cloud "
+                       "needs one (for example *.sav)" % where)
+            pattern = ""
+        else:
+            pattern = pattern.strip()
+            if "/" in pattern or "\\" in pattern:
+                report.add("SRD079", "error", str(path),
+                           "%s pattern %r contains a path "
+                           "separator; the folder belongs in "
+                           "subdirectory, the pattern matches "
+                           "file names only" % (where, pattern[:60]))
+            if pattern == "*" and recursive:
+                report.add("SRD079", "warning", str(path),
+                           "%s pattern '*' with recursive syncs "
+                           "the whole folder tree, including "
+                           "logs, caches and settings" % where,
+                           "Narrow the pattern to the save files "
+                           "(for example *.sav).")
+            lowered = pattern.lower()
+            if any(fnmatch.fnmatchcase(lowered, machine)
+                   or fnmatch.fnmatchcase(machine, lowered)
+                   for machine in _CLOUD_MACHINE_PATTERNS):
+                report.add("SRD079", "warning", str(path),
+                           "%s pattern %r can sync machine-local "
+                           "settings, logs or steam_autocloud.vdf "
+                           "between PCs" % (where, pattern[:60]),
+                           "Sync save data only; settings that "
+                           "name resolutions, paths or hardware "
+                           "break on another machine.")
+        identity = (root, str(subdirectory).strip().lower(),
+                    pattern.lower(), os_value, recursive)
+        if identity in seen_paths:
+            report.add("SRD079", "warning", str(path),
+                       "%s duplicates an earlier root path "
+                       "(%s, %r)" % (where, root, pattern[:60]),
+                       "Remove the duplicate entry.")
+        seen_paths.add(identity)
+
+    overrides = data.get("root_overrides", [])
+    if overrides is None:
+        overrides = []
+    if not isinstance(overrides, list):
+        report.add("SRD080", "error", str(path),
+                   "root_overrides is not a list")
+        overrides = []
+    seen_overrides = set()
+    overridden = set()
+    for index, entry in enumerate(overrides):
+        where = "root_overrides[%d]" % index
+        if not isinstance(entry, dict):
+            report.add("SRD080", "error", str(path),
+                       "%s is not an object" % where)
+            continue
+        extra = sorted(set(entry) - {
+            "original_root", "os", "new_root",
+            "add_replace_path", "replace_path"})
+        if extra:
+            report.add("SRD076", "warning", str(path),
+                       "%s has unknown key(s): %s (possible typo)"
+                       % (where, ", ".join(extra)))
+        original_value = entry.get("original_root")
+        original = _CLOUD_ROOT_BY_LOWER.get(
+            original_value.strip().lower()
+            if isinstance(original_value, str) else "")
+        new_value = entry.get("new_root")
+        new_root = _CLOUD_ROOT_BY_LOWER.get(
+            new_value.strip().lower()
+            if isinstance(new_value, str) else "")
+        os_value = _cloud_os(entry.get("os"))
+        if original is None or new_root is None:
+            report.add("SRD080", "error", str(path),
+                       "%s maps %r to %r; both must be documented "
+                       "Steam Cloud roots"
+                       % (where, original_value, new_value))
+            continue
+        if os_value is None or os_value == "All":
+            report.add("SRD080", "error", str(path),
+                       "%s os is %r; an override targets one OS "
+                       "(Windows, Mac or Linux)"
+                       % (where, entry.get("os")))
+            continue
+        overridden.add((original, os_value))
+        if original not in declared:
+            report.add("SRD080", "warning", str(path),
+                       "%s overrides %s, but no root path "
+                       "declares that root; the override does "
+                       "nothing" % (where, original),
+                       "Add the root path, or remove the "
+                       "override.")
+        elif any(restriction != "All"
+                 for restriction in declared[original]):
+            report.add("SRD080", "error", str(path),
+                       "%s overrides %s, but that root path is "
+                       "OS-restricted; overrides only apply to "
+                       "cross-platform (All) root paths"
+                       % (where, original),
+                       "Set the root path OS restriction to All "
+                       "and let overrides remap it per OS.")
+        if (original, os_value) in seen_overrides:
+            report.add("SRD080", "warning", str(path),
+                       "%s duplicates the %s override for %s"
+                       % (where, os_value, original),
+                       "Keep one override per root and OS.")
+        seen_overrides.add((original, os_value))
+        for key in ("add_replace_path", "replace_path"):
+            for problem in _cloud_subdirectory_problems(
+                    entry.get(key)):
+                report.add("SRD080", "error", str(path),
+                           "%s %s %s" % (where, key, problem))
+    # A root that only exists on one OS, declared cross-platform
+    # with no override for the other desktop OSes, silently stops
+    # syncing there; the same holds for an explicit restriction.
+    for root, restrictions in declared.items():
+        root_os = _cloud_root_os(root)
+        for restriction in restrictions:
+            if restriction != "All":
+                report.add("SRD080", "warning", str(path),
+                           "root path %s is restricted to %s; "
+                           "saves will not sync to other "
+                           "platforms" % (root, restriction),
+                           "Use All plus root overrides if the "
+                           "game ships on more than one OS; "
+                           "baseline this if it does not.")
+            elif root_os != "All" and not any(
+                    target == root for target, _os in overridden):
+                report.add("SRD080", "warning", str(path),
+                           "root path %s only exists on %s and "
+                           "has no root override; saves will "
+                           "not sync to other platforms"
+                           % (root, root_os),
+                           "Add root overrides for the other "
+                           "OSes the game ships on, or baseline "
+                           "this for a single-platform game.")
+
+    expected = data.get("expected_files", [])
+    if expected is None:
+        expected = []
+    if not isinstance(expected, list):
+        report.add("SRD081", "error", str(path),
+                   "expected_files is not a list")
+        expected = []
+    total = 0
+    largest = 0
+    valid_expected = 0
+    for index, entry in enumerate(expected):
+        where = "expected_files[%d]" % index
+        if not isinstance(entry, dict):
+            report.add("SRD081", "error", str(path),
+                       "%s is not an object with name and "
+                       "max_bytes" % where)
+            continue
+        size = entry.get("max_bytes", entry.get("bytes"))
+        if not _is_positive_int(size):
+            report.add("SRD081", "error", str(path),
+                       "%s max_bytes is %r; give the largest "
+                       "size this file can reach, in bytes"
+                       % (where, size))
+            continue
+        valid_expected += 1
+        total += size
+        largest = max(largest, size)
+        name = entry.get("name", where)
+        if size >= CLOUD_SINGLE_FILE_LARGE_BYTES:
+            report.add("SRD081", "warning", str(path),
+                       "expected cloud file %s can reach %d "
+                       "bytes; files this large sync slowly and "
+                       "risk conflicts" % (name, size),
+                       "Split the save, or store only the "
+                       "changing part in Steam Cloud.")
+        elif size > CLOUD_SINGLE_FILE_WARN_BYTES:
+            report.add("SRD081", "warning", str(path),
+                       "expected cloud file %s can reach %d "
+                       "bytes, over the 100 MB single-file "
+                       "cloud limit" % (name, size),
+                       "Split the save into smaller files.")
+    if valid_expected:
+        if max_files is not None and valid_expected > max_files:
+            report.add("SRD081", "error", str(path),
+                       "%d expected cloud files exceed "
+                       "max_files_per_user %d; the extra files "
+                       "would not sync"
+                       % (valid_expected, max_files),
+                       "Raise max_files_per_user or sync fewer "
+                       "files.")
+        if quota is not None and total > quota:
+            report.add("SRD081", "error", str(path),
+                       "expected cloud files total %d bytes, "
+                       "over byte_quota_per_user %d; saves "
+                       "would stop syncing once full"
+                       % (total, quota),
+                       "Raise the quota or shrink the saves.")
+        elif quota is not None and total > quota * 4 // 5:
+            report.add("SRD077", "warning", str(path),
+                       "expected cloud files total %d bytes, "
+                       "over 80%% of byte_quota_per_user %d; "
+                       "one larger save can fill it"
+                       % (total, quota),
+                       "Leave headroom above the expected "
+                       "total.")
+        if quota is not None and max_files is not None \
+                and quota < max_files * largest:
+            report.add("SRD077", "warning", str(path),
+                       "byte_quota_per_user %d cannot hold "
+                       "max_files_per_user %d files at the "
+                       "largest expected size %d bytes"
+                       % (quota, max_files, largest),
+                       "Align the quota and file-count cap "
+                       "with the real save sizes.")
+
 
 
 # ---------------------------------------------------------------------------
@@ -6603,6 +7945,30 @@ RULE_DESCRIPTIONS = {
     "SRD061": "Debug C/C++ runtime DLL (Debug build)",
     "SRD062": "Unity executable / _Data folder pairing is broken",
     "SRD063": "32-bit-only Mach-O binary cannot run on modern macOS",
+    "SRD064": "Store copy file is missing, unreadable or empty",
+    "SRD065": "Store copy still contains placeholders",
+    "SRD066": "Store copy states a price or discount",
+    "SRD067": "Store copy states a date or release timing",
+    "SRD068": "Store copy link/contact problem",
+    "SRD069": "Store tags are missing, too few, too many or duplicated",
+    "SRD070": "Short description / about text problem",
+    "SRD071": "Store copy name or English copy is missing",
+    "SRD072": "Achievement icon pair is incomplete or duplicated",
+    "SRD073": "Achievement count exceeds a Steam limit",
+    "SRD074": "Identical achievement icon reused",
+    "SRD075": "Achievement icon format or size problem",
+    "SRD076": "Steam Cloud draft file is missing or malformed",
+    "SRD077": "Steam Cloud quota or file-count problem",
+    "SRD078": "Steam Cloud root path or subdirectory problem",
+    "SRD079": "Steam Cloud file pattern problem",
+    "SRD080": "Steam Cloud OS restriction or root override problem",
+    "SRD081": "Expected Steam Cloud files exceed quota or limits",
+    "SRD082": "EULA / account / DRM / anti-cheat disclosure undecided",
+    "SRD083": "EULA draft or legal-lines problem",
+    "SRD084": "Third-party account disclosure problem",
+    "SRD085": "DRM or anti-cheat disclosure names no service",
+    "SRD086": "Redistributable package may need declaring "
+              "(VC++ / DirectX / .NET)",
     "SRD100": "SteamPipe script could not be parsed",
     "SRD101": "SteamPipe script root key is wrong",
     "SRD102": "AppID is missing or invalid",
@@ -6988,45 +8354,153 @@ def _mockup_image(slot, rep, extra_class=""):
                html.escape(alt, quote=True)))
 
 
+def _mockup_screenshot_picker(screenshots):
+    """CSS-only screenshot selector for the store-page mockup.
+
+    Up to five screenshots are stacked in one stage; radio inputs
+    and thumbnail labels switch which layer is shown, with no
+    JavaScript.  Each layer reuses the single embedded copy held
+    in its CSS variable, so selecting adds no image bytes.
+    """
+    shown = screenshots[:5]
+    if not shown:
+        return ('<div class="mockup-shot-picker">%s'
+                '<div class="mockup-thumbs">%s</div></div>'
+                % (_mockup_image("screenshot", None),
+                   _mockup_image("screenshot", None,
+                                 "mockup-thumb")))
+    inputs = []
+    layers = []
+    thumbs = []
+    for index, item in enumerate(shown, 1):
+        entry = item[0]
+        rel = entry.get("rel") or ""
+        label = "Screenshot %d: %s" % (index, rel)
+        inputs.append(
+            '<input class="mockup-control-input" type="radio" '
+            'name="mockup-screenshot" id="srd-shot-%d"%s '
+            'aria-label="%s">'
+            % (index, " checked" if index == 1 else "",
+               html.escape(label, quote=True)))
+        layers.append(_mockup_image(
+            "screenshot", item,
+            "mockup-shot-layer mockup-shot-layer-%d" % index))
+        thumbs.append(
+            '<label class="mockup-thumb-label '
+            'mockup-thumb-label-%d" for="srd-shot-%d" '
+            'aria-label="%s">%s</label>'
+            % (index, index, html.escape(label, quote=True),
+               _mockup_image("screenshot", item, "mockup-thumb")))
+    return ('<div class="mockup-shot-picker">%s'
+            '<div class="mockup-shot-stage">%s</div>'
+            '<div class="mockup-thumbs">%s</div></div>'
+            % ("".join(inputs), "".join(layers), "".join(thumbs)))
+
+
+# Logo positions offered over the hero mockup.  These approximate
+# the placements a developer may compare; Steam's exact choices
+# and coordinates are not reproduced.
+_MOCKUP_LOGO_POSITIONS = (
+    ("bottom-left", "Bottom left"),
+    ("bottom-center", "Bottom center"),
+    ("bottom-right", "Bottom right"),
+    ("center", "Center"),
+    ("top-left", "Top left"),
+)
+
+
+def _mockup_hero_block(hero, logo):
+    """Hero mockup with CSS-only logo-position and safe-area
+    controls, or a plain placeholder when no hero is embedded."""
+    if hero is None or hero[1] is None:
+        return _mockup_image("hero", hero, "mockup-hero")
+    if logo is not None and logo[1] is not None:
+        logo_overlay = (
+            '<div class="mockup-hero-logo asset-bg" '
+            'style="background-image:var(%s)" role="img" '
+            'aria-label="Library logo over hero: %s"></div>'
+            % (logo[1], html.escape(logo[0].get("rel") or "",
+                                    quote=True)))
+    elif logo is not None:
+        logo_overlay = ('<div class="mockup-hero-logo '
+                        'mockup-missing"><span>Logo: %s'
+                        "</span></div>"
+                        % html.escape(logo[2] or "not embedded"))
+    else:
+        logo_overlay = ('<div class="mockup-hero-logo '
+                        'mockup-missing"><span>Logo: missing'
+                        "</span></div>")
+    inputs = []
+    labels = []
+    for value, text in _MOCKUP_LOGO_POSITIONS:
+        inputs.append(
+            '<input class="mockup-control-input" type="radio" '
+            'name="mockup-logo-position" '
+            'id="srd-logo-%s"%s aria-label="Logo position: %s">'
+            % (value,
+               " checked" if value == "bottom-left" else "",
+               text))
+        labels.append(
+            '<label class="mockup-control-label" '
+            'for="srd-logo-%s">%s</label>' % (value, text))
+    inputs.append(
+        '<input class="mockup-control-input" type="checkbox" '
+        'id="srd-safe-area" checked '
+        'aria-label="Show hero safe area">')
+    labels.append(
+        '<label class="mockup-control-label" '
+        'for="srd-safe-area">Safe area</label>')
+    return (
+        '<div class="mockup-hero-wrap">%s'
+        '<div class="mockup-controls" role="group" '
+        'aria-label="Logo position and safe area">'
+        '<span class="mockup-controls-title">Logo position:</span>'
+        "%s</div>"
+        '<div class="mockup-hero asset-bg" '
+        'style="background-image:var(%s)" role="img" '
+        'aria-label="Library hero preview">'
+        '<div class="mockup-safe-area"><span>safe area '
+        "860x380</span></div>%s</div></div>"
+        % ("".join(inputs), "".join(labels), hero[1],
+           logo_overlay))
+
+
 def _html_asset_mockups(representatives, screenshots):
-    """Approximate store/library surfaces (2A mockups).
+    """Approximate store/library surfaces (2A mockups, 2B controls).
 
     Layouts are approximations for judging artwork legibility,
     not a copy of Steam's interface; no Steam UI assets are used.
+    Screenshot selection, logo position and the safe-area toggle
+    are CSS-only radio/checkbox controls (no JavaScript), and the
+    optional page background is applied behind the store-page
+    mockup when an embeddable copy is present.
     """
     rep = representatives.get
-    thumbs = "".join(
-        _mockup_image("screenshot", item, "mockup-thumb")
-        for item in screenshots[:5])
-    if not thumbs:
-        thumbs = _mockup_image("screenshot", None, "mockup-thumb")
-    hero = rep("hero")
-    logo = rep("logo")
-    if hero is not None and hero[1] is not None:
-        logo_overlay = ""
-        if logo is not None and logo[1] is not None:
-            logo_overlay = (
-                '<div class="mockup-hero-logo asset-bg" '
-                'style="background-image:var(%s)" role="img" '
-                'aria-label="Library logo over hero"></div>'
-                % logo[1])
-        elif logo is not None:
-            logo_overlay = ('<div class="mockup-hero-logo '
-                            'mockup-missing"><span>Logo: %s'
-                            "</span></div>"
-                            % html.escape(logo[2] or "not embedded"))
-        else:
-            logo_overlay = ('<div class="mockup-hero-logo '
-                            'mockup-missing"><span>Logo: missing'
-                            "</span></div>")
-        hero_block = (
-            '<div class="mockup-hero asset-bg" '
-            'style="background-image:var(%s)" role="img" '
-            'aria-label="Library hero preview">'
-            '<div class="mockup-safe-area"><span>safe area '
-            "860x380</span></div>%s</div>" % (hero[1], logo_overlay))
+    page_background = rep("page_background")
+    if page_background is not None and page_background[1] is not None:
+        store_style = (
+            ' style="background-image:linear-gradient('
+            'rgba(0,0,0,0.45),rgba(0,0,0,0.45)),var(%s)"'
+            % page_background[1])
+        store_class = "mockup-store-top mockup-store-has-bg"
+        background_note = (
+            '<p class="mockup-bg-note">Page background applied: '
+            "<code>%s</code></p>"
+            % html.escape(page_background[0].get("rel") or ""))
+    elif page_background is not None:
+        store_style = ""
+        store_class = "mockup-store-top"
+        background_note = (
+            '<p class="mockup-bg-note">Page background not '
+            "applied: %s</p>"
+            % html.escape(page_background[2] or "not embedded"))
     else:
-        hero_block = _mockup_image("hero", hero, "mockup-hero")
+        store_style = ""
+        store_class = "mockup-store-top"
+        background_note = (
+            '<p class="mockup-bg-note">Page background: not '
+            "supplied (optional; Steam may auto-generate one "
+            "from a screenshot).</p>")
     library_cards = "".join(
         '<div class="mockup-library-card">%s'
         '<div class="mockup-line"></div></div>'
@@ -7041,9 +8515,8 @@ def _html_asset_mockups(representatives, screenshots):
         "Steam's interface and exact sizes, cropping and spacing "
         "on Steam may differ.</p>"
         '<div class="mockup-grid">'
-        '<article class="mockup"><h4>Store page top</h4>'
-        '<div class="mockup-store-top">%s<div>%s'
-        '<div class="mockup-thumbs">%s</div></div></div></article>'
+        '<article class="mockup"><h4>Store page top</h4>%s'
+        '<div class="%s"%s>%s%s</div></article>'
         '<article class="mockup"><h4>Search / list row</h4>'
         '<div class="mockup-list-row">%s<div class="mockup-lines">'
         '<div class="mockup-line mockup-line-wide"></div>'
@@ -7061,17 +8534,18 @@ def _html_asset_mockups(representatives, screenshots):
         "(hero + logo)</h4>%s</article>"
         "</div></div>"
         % (
+            background_note,
+            store_class,
+            store_style,
             _mockup_image("header", rep("header")),
-            _mockup_image("screenshot",
-                          screenshots[0] if screenshots else None),
-            thumbs,
+            _mockup_screenshot_picker(screenshots),
             _mockup_image("small", rep("small"), "mockup-small-184"),
             _mockup_image("small", rep("small"), "mockup-small-120"),
             _mockup_image("main", rep("main")),
             _mockup_image("vertical", rep("vertical")),
             library_cards,
             _mockup_image("library_header", rep("library_header")),
-            hero_block,
+            _mockup_hero_block(rep("hero"), rep("logo")),
         ))
 
 
@@ -7352,6 +8826,82 @@ details { margin-top: 1.5rem; }
   background-position: left bottom; }
 .mockup-hero-logo.mockup-missing { border: 1px dashed #cccccc;
   color: #555555; }
+.mockup-store-has-bg { background-size: cover;
+  background-repeat: no-repeat; background-position: center;
+  border-radius: 0.5rem; padding: 0.5rem; box-sizing: border-box; }
+.mockup-bg-note { color: #555555; margin: 0 0 0.5rem;
+  font-size: 0.85rem; overflow-wrap: anywhere; }
+.mockup-control-input { position: absolute; opacity: 0;
+  width: 1px; height: 1px; }
+.mockup-shot-picker, .mockup-hero-wrap { position: relative;
+  min-width: 0; }
+.mockup-shot-stage .mockup-shot-layer { display: none; }
+#srd-shot-1:checked ~ .mockup-shot-stage .mockup-shot-layer-1,
+#srd-shot-2:checked ~ .mockup-shot-stage .mockup-shot-layer-2,
+#srd-shot-3:checked ~ .mockup-shot-stage .mockup-shot-layer-3,
+#srd-shot-4:checked ~ .mockup-shot-stage .mockup-shot-layer-4,
+#srd-shot-5:checked ~ .mockup-shot-stage .mockup-shot-layer-5 {
+  display: flex; }
+.mockup-thumb-label { display: block; cursor: pointer;
+  border-radius: 0.25rem; min-width: 0; }
+#srd-shot-1:checked ~ .mockup-thumbs .mockup-thumb-label-1,
+#srd-shot-2:checked ~ .mockup-thumbs .mockup-thumb-label-2,
+#srd-shot-3:checked ~ .mockup-thumbs .mockup-thumb-label-3,
+#srd-shot-4:checked ~ .mockup-thumbs .mockup-thumb-label-4,
+#srd-shot-5:checked ~ .mockup-thumbs .mockup-thumb-label-5 {
+  outline: 3px solid #1a73e8; outline-offset: 1px; }
+#srd-shot-1:focus-visible ~ .mockup-thumbs .mockup-thumb-label-1,
+#srd-shot-2:focus-visible ~ .mockup-thumbs .mockup-thumb-label-2,
+#srd-shot-3:focus-visible ~ .mockup-thumbs .mockup-thumb-label-3,
+#srd-shot-4:focus-visible ~ .mockup-thumbs .mockup-thumb-label-4,
+#srd-shot-5:focus-visible ~ .mockup-thumbs .mockup-thumb-label-5 {
+  outline: 3px dashed #f9ab00; outline-offset: 2px; }
+.mockup-controls { display: flex; flex-wrap: wrap; gap: 0.35rem;
+  align-items: center; margin: 0 0 0.5rem; }
+.mockup-controls-title { color: #555555; font-size: 0.85rem; }
+.mockup-control-label { border: 1px solid #cccccc;
+  border-radius: 999px; padding: 0.15rem 0.6rem; cursor: pointer;
+  font-size: 0.85rem; }
+#srd-logo-bottom-left:checked ~ .mockup-controls
+  label[for="srd-logo-bottom-left"],
+#srd-logo-bottom-center:checked ~ .mockup-controls
+  label[for="srd-logo-bottom-center"],
+#srd-logo-bottom-right:checked ~ .mockup-controls
+  label[for="srd-logo-bottom-right"],
+#srd-logo-center:checked ~ .mockup-controls
+  label[for="srd-logo-center"],
+#srd-logo-top-left:checked ~ .mockup-controls
+  label[for="srd-logo-top-left"],
+#srd-safe-area:checked ~ .mockup-controls
+  label[for="srd-safe-area"] {
+  background: #1a73e8; border-color: #1a73e8; color: #ffffff; }
+#srd-logo-bottom-left:focus-visible ~ .mockup-controls
+  label[for="srd-logo-bottom-left"],
+#srd-logo-bottom-center:focus-visible ~ .mockup-controls
+  label[for="srd-logo-bottom-center"],
+#srd-logo-bottom-right:focus-visible ~ .mockup-controls
+  label[for="srd-logo-bottom-right"],
+#srd-logo-center:focus-visible ~ .mockup-controls
+  label[for="srd-logo-center"],
+#srd-logo-top-left:focus-visible ~ .mockup-controls
+  label[for="srd-logo-top-left"],
+#srd-safe-area:focus-visible ~ .mockup-controls
+  label[for="srd-safe-area"] {
+  outline: 3px dashed #f9ab00; outline-offset: 2px; }
+#srd-logo-bottom-center:checked ~ .mockup-hero .mockup-hero-logo {
+  left: 50%%; right: auto; top: auto; bottom: 8%%;
+  transform: translateX(-50%%); background-position: center bottom; }
+#srd-logo-bottom-right:checked ~ .mockup-hero .mockup-hero-logo {
+  left: auto; right: 4%%; top: auto; bottom: 8%%;
+  transform: none; background-position: right bottom; }
+#srd-logo-center:checked ~ .mockup-hero .mockup-hero-logo {
+  left: 50%%; right: auto; top: 50%%; bottom: auto;
+  transform: translate(-50%%, -50%%); background-position: center; }
+#srd-logo-top-left:checked ~ .mockup-hero .mockup-hero-logo {
+  left: 4%%; right: auto; top: 8%%; bottom: auto;
+  transform: none; background-position: left top; }
+#srd-safe-area:not(:checked) ~ .mockup-hero .mockup-safe-area {
+  display: none; }
 @media (max-width: 40rem) {
   .mockup-store-top { grid-template-columns: minmax(0, 1fr); }
   .mockup-small-184 { width: 138px; height: 52px; }
@@ -7373,6 +8923,8 @@ summary { cursor: pointer; font-weight: 600; }
   .asset-frame, .mockup-img, .mockup-hero {
     background-color: #2a2a2a; }
   .mockup-missing { color: #aaaaaa; }
+  .mockup-bg-note, .mockup-controls-title { color: #aaaaaa; }
+  .mockup-control-label { border-color: #444444; }
   .mockup-line { background: #444444; }
   .asset-checkerboard { background-color: #2a2a2a; }
   .asset-status-ok { color: #7ee2a0; }
@@ -7488,7 +9040,8 @@ COMPLETION_COMMANDS = ("check", "check-scripts", "init-config", "completion")
 COMPLETION_SHELLS = ("bash", "zsh", "fish")
 COMPLETION_OPTIONS = {
     "check": (
-        "--assets", "--ai-disclosure", "--require-ai-disclosure",
+        "--assets", "--ai-disclosure", "--store-copy", "--cloud-config",
+        "--require-ai-disclosure",
         "--no-require-ai-disclosure",
         "--config", "--format", "--fail-on", "--max-file-mb",
         "--max-total-mb", "--expect-exe", "--require-steam-api",
@@ -7507,13 +9060,15 @@ COMPLETION_OPTIONS = {
 }
 # Options that take a value (everything else above is a plain flag).
 COMPLETION_VALUE_OPTIONS = frozenset((
-    "--assets", "--ai-disclosure", "--config", "--format", "--fail-on",
+    "--assets", "--ai-disclosure", "--store-copy", "--cloud-config",
+    "--config", "--format", "--fail-on",
     "--max-file-mb", "--max-total-mb", "--expect-exe", "--ignore",
     "--scripts", "--baseline", "--write-baseline", "--output",
 ))
 # Value options whose value is a filesystem path (fish file completion).
 COMPLETION_PATH_OPTIONS = frozenset((
-    "--assets", "--ai-disclosure", "--config", "--scripts",
+    "--assets", "--ai-disclosure", "--store-copy", "--cloud-config",
+    "--config", "--scripts",
     "--baseline", "--write-baseline", "--output",
 ))
 
@@ -7702,6 +9257,18 @@ def build_parser():
     check.add_argument("--ai-disclosure", metavar="FILE",
                        help="draft answers for the Content Survey "
                             "generative-AI section")
+    check.add_argument("--store-copy", metavar="FILE",
+                       help="draft store-page copy with labelled "
+                            "sections (Name / Short description / "
+                            "About / Tags / Support); checked for "
+                            "prices, dates, links, tags and length")
+    check.add_argument("--cloud-config", metavar="FILE",
+                       help="draft Steam Cloud settings as JSON "
+                            "(byte_quota_per_user, "
+                            "max_files_per_user, root_paths, "
+                            "root_overrides, expected_files); "
+                            "checked for quota, roots, patterns "
+                            "and OS overrides")
     check.add_argument("--require-ai-disclosure", action=argparse.BooleanOptionalAction,
                        default=None,
                        help="fail if --ai-disclosure is not given")
@@ -7781,7 +9348,8 @@ def _merge_config(args):
     if getattr(args, "config", None):
         cfg.update(load_config(args.config))
     for key in ("fail_on", "max_file_mb", "max_total_mb", "expect_exe",
-                "ignore", "assets", "ai_disclosure", "scripts"):
+                "ignore", "assets", "ai_disclosure", "scripts",
+                "store_copy", "cloud_config"):
         value = getattr(args, key, None)
         if value is not None:
             cfg[key] = value
@@ -7836,11 +9404,14 @@ def cmd_check(args):
             return 2
 
     report = Report(build_dir=args.build_dir)
-    scan_build(args.build_dir, cfg, report)
+    build_entries = scan_build(args.build_dir, cfg, report)
     if cfg["assets"] is not None:
         scan_assets(cfg["assets"], report)
     check_ai_disclosure(cfg["ai_disclosure"],
                         cfg["require_ai_disclosure"], report)
+    check_store_copy(cfg["store_copy"], report,
+                     [entry.rel for entry in build_entries])
+    check_cloud_config(cfg["cloud_config"], report)
     if script_paths is not None:
         scan_scripts(script_paths, report, count_files=False,
                      scan_content=cfg["scan_content"])
@@ -7855,6 +9426,12 @@ def cmd_check(args):
     if cfg["ai_disclosure"] is not None:
         protected_files.append(
             (cfg["ai_disclosure"], "--ai-disclosure file"))
+    if cfg["store_copy"] is not None:
+        protected_files.append(
+            (cfg["store_copy"], "--store-copy file"))
+    if cfg["cloud_config"] is not None:
+        protected_files.append(
+            (cfg["cloud_config"], "--cloud-config file"))
     for script_path in script_paths or ():
         protected_files.append((str(script_path), "script file"))
     return _emit_report(report, args.format, cfg["fail_on"],
@@ -8049,6 +9626,8 @@ CLI_PATH_ARGS = {
         ("build_dir", "build directory"),
         ("assets", "--assets"),
         ("ai_disclosure", "--ai-disclosure"),
+        ("store_copy", "--store-copy"),
+        ("cloud_config", "--cloud-config"),
         ("config", "--config"),
         ("scripts", "--scripts"),
         ("baseline", "--baseline"),

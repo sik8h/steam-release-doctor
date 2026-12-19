@@ -15,6 +15,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   overlaid on the hero and a safe-area guide. Each slot's
   representative image is embedded once and shared between the contact
   sheet and the mockups.
+- Extended the HTML mockups: screenshot thumbnails switch the featured
+  screenshot (up to five), the library detail offers five logo positions
+  and a safe-area toggle, and a present Page Background is applied behind
+  the store page top.
+- Added store-copy draft checks (`--store-copy`, config key `store_copy`,
+  new check codes SRD064-SRD071): missing/unreadable/empty draft (error),
+  TODO/TBD placeholders, price/discount and date/release expressions,
+  description links/contacts and support contact, tag count/duplicates,
+  short-description and `About` problems, and missing game name or
+  English copy (warnings).
+- Added achievement icon checks, only when icons are present
+  (`achievements/` subfolder or `_ACHIEVED` / `_UNACHIEVED` file names;
+  new check codes SRD072-SRD075): pair
+  mismatches, icon count, byte-identical icon reuse, and
+  format/non-square/under-64px icons; corrupt icons reuse SRD032.
+- Added Steam Cloud configuration draft checks (`--cloud-config`, config
+  key `cloud_config`, new check codes SRD076-SRD081): missing, unreadable,
+  or invalid JSON draft, byte quota and max files, root paths and
+  subdirectories, file patterns, OS restrictions and root overrides, and
+  expected save files.
+- Added disclosure-section checks to `--store-copy` (new check codes
+  SRD082-SRD085): undecided EULA / third-party account / DRM / anti-cheat
+  disclosures, link-only or very short EULA, provider-less third-party
+  account, service-less DRM/anti-cheat, and contradictions with
+  anti-cheat/DRM files or `EULA*.txt` in the build.
+- Added redistributable package estimation (new check code SRD086, info,
+  one finding per package and architecture): VC++ 2005-2022, DirectX
+  June 2010, .NET Framework, and modern .NET. Unshipped redistributable
+  DLLs are reported as SRD086 info instead of missing-DLL errors, since
+  declaring the package in Steamworks' Redistributables tab also
+  resolves them. 134 check codes in total.
 
 ## [1.4.0] - 2026-12-19
 

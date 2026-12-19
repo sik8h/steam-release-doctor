@@ -46,6 +46,8 @@ steam-release-doctor --version
 | `--assets DIR` | `DIR`의 스토어/라이브러리 이미지도 검사(아래 규격 참조) |
 | `--ai-disclosure FILE` | AI 고지 초안 파일이 준비됐는지 검사 |
 | `--require-ai-disclosure` | AI 고지 초안이 없으면 오류로 처리 |
+| `--store-copy FILE` | 스토어 문구 초안 파일 검사(아래 참조) |
+| `--cloud-config FILE` | Steam Cloud 설정 초안 파일 검사(아래 참조) |
 | `--config FILE` | 설정 파일에서 설정을 읽음(`init-config` 참조) |
 | `--format text\|json\|github\|sarif\|html` | 출력 형식(기본값 `text`) |
 | `--fail-on error\|warning\|never` | 종료 코드 1이 되는 최소 심각도 |
@@ -64,7 +66,8 @@ steam-release-doctor --version
 `init-config [path]`는 수정해서 `--config`로 다시 넘길 수 있는 설정
 템플릿을 씁니다. 설정 키는 `ignore`, `expect_exe`, `max_file_mb`,
 `max_total_mb`, `require_steam_api`, `fail_on`, `assets`, `ai_disclosure`,
-`require_ai_disclosure`, `scripts`, `scan_content`, `duplicates`입니다.
+`require_ai_disclosure`, `store_copy`, `cloud_config`, `scripts`, `scan_content`,
+`duplicates`입니다.
 설정 파일 안의 상대 경로는 설정 파일이 있는 폴더 기준으로 해석하고,
 명령줄 옵션이 설정 값보다 우선합니다. `check-scripts`도 `--config`를
 받습니다(`scan_content`와 `fail_on` 키가 적용됩니다).
@@ -99,6 +102,11 @@ steam-release-doctor --version
 - Windows 실행 파일이 가져오는(PE import 테이블) 비시스템 DLL: 빌드 어디에도
   없으면 오류, 실행 파일과 같은 폴더가 아닌 다른 폴더에만 있으면 경고
   (로더 탐색 경로 문제)입니다.
+- 가져오는(import) DLL로 추정되는 재배포 패키지(SRD086, 정보, 패키지와
+  아키텍처당 1건): VC++ 2005-2022, DirectX June 2010, .NET Framework,
+  현대 .NET. 동봉되지 않은 재배포 DLL은 누락 오류 대신 여기서 보고합니다.
+  Steamworks의 Redistributables 탭에 패키지를 선언해도 해결되기 때문입니다.
+  동봉 복사본과 동봉 설치 파일은 함께 적습니다.
 - 디버그 심볼과 Unity의 `*_DoNotShip` /
   `*_BackUpThisFolder_ButDontShipItWithYourGame` 폴더.
 - 동봉됐거나 가져오는(import) `MSVCP*D.dll`, `VCRUNTIME*D.dll`,
@@ -159,6 +167,13 @@ Page Background 1438×810, Bundle Header 707×232, App Icon 184×184 JPG,
 Event Cover 800×450, Event Header 1920×622. 있는데 규격이 틀리면
 오류(SRD026)이고, JPG가 아닌 App Icon은 경고(SRD032)입니다.
 
+같은 폴더의 업적 아이콘도 있을 때만 검사합니다(`achievements/` 하위
+폴더, 또는 `_ACHIEVED`·`_UNACHIEVED`로 끝나는 파일명). 아이콘이 없으면
+아무것도 보고하지 않습니다. 짝 불일치는 SRD072, 개수는 SRD073(요약 정보,
+100개 초과 경고, 5,000개 초과 오류), 바이트가 같은 아이콘 재사용은
+SRD074, 형식·비정사각형·64px 미만은 SRD075 경고(크기 안내는 정보)이며,
+손상된 아이콘은 SRD032를 재사용합니다.
+
 ### AI 고지 (`--ai-disclosure`)
 
 Steam의 콘텐츠 설문(Content Survey)은 게임에 Pre-Generated AI 콘텐츠(개발
@@ -166,6 +181,35 @@ Steam의 콘텐츠 설문(Content Survey)은 게임에 Pre-Generated AI 콘텐�
 콘텐츠(게임 실행 중 AI가 만드는 콘텐츠)가 있는지 묻습니다. 이 도구는 이를
 설명하는 고지 초안 파일이 준비됐는지만 검사하며, 설문을 대신 제출하지는
 않습니다.
+
+### 스토어 문구 (`--store-copy`)
+
+`--store-copy FILE`은 스토어 문구 초안을 검사합니다(SRD064-SRD071).
+라벨 섹션(`Name`, `Short description`, `About`, `Tags`, `Support`)을
+쓰세요. 한국어 라벨과 마크다운 제목도 되며, 라벨 없는 본문은 `About`으로
+취급합니다. 파일이 없거나 읽을 수 없거나 비어 있으면 오류(SRD064)이고,
+나머지는 경고입니다: TODO/TBD 자리표시자(SRD065), 가격·할인 표현
+(SRD066), 날짜·출시 표현(SRD067), 설명란 링크·연락처와 연락처 없는
+지원란(SRD068), 태그 없음·부족·과다·중복(SRD069), 짧은 설명
+없음·과다 길이·마크업·`About` 없음(SRD070), 게임 이름 없음·영어 문구
+없음(SRD071). 휴리스틱이라 게임 내 가격이나 스토리 날짜는 오탐일 수
+있으니, 확인한 경우는 기준선으로 억제하세요.
+
+고지 섹션(`EULA`, `Third-party account`, `DRM`, `Anti-cheat`,
+`Legal lines`; 한국어 라벨도 됩니다)도 검사합니다(SRD082-SRD085):
+미결정 고지(전부 없으면 정보, 일부만 없으면 경고), 링크만 있거나
+너무 짧거나 법적 고지에 언급된 EULA, 제공자 이름 없는 제3자 계정,
+서비스 이름 없는 DRM·안티치트. 빌드에 안티치트·DRM 파일이나
+`EULA*.txt`가 있는데 초안이 `none`이라고 하면 그 모순을 경고합니다.
+
+### Steam Cloud (`--cloud-config`)
+
+`--cloud-config FILE`은 JSON 형식의 Steam Cloud 설정 초안을 검사합니다
+(SRD076-SRD081; 설정 키 `cloud_config`). 파일 없음·읽기 불가·형식
+오류(SRD076), 용량과 최대 파일 수(SRD077), 루트 경로와 하위 폴더
+(SRD078), 파일 패턴(SRD079), OS 제한과 루트 오버라이드(SRD080),
+예상 저장 파일(SRD081)을 봅니다. Steamworks 설정을 읽거나 파일을
+동기화하지는 않습니다.
 
 ### SteamPipe 빌드 스크립트 (`check-scripts`, `--scripts`)
 
@@ -306,7 +350,10 @@ python3 steam_release_doctor.py check build/windows \
   스토어·라이브러리 모의 화면 7종도 함께 보여 줍니다: 스토어 상단,
   검색·목록 행, 홈 캐러셀, 세일 카드, 라이브러리 그리드, 최근 플레이,
   라이브러리 상세(Hero 위 Logo 겹침·안전 영역 안내). Steam의 정확한
-  배치와는 다를 수 있는 근사 화면입니다. 보고서에 원본 아트워크가
+  배치와는 다를 수 있는 근사 화면입니다. 스크린샷 썸네일로 대표 화면을
+  바꾸고(최대 5장), 라이브러리 상세에서는 로고 위치 5종과 안전 영역
+  켜기/끄기를 고를 수 있으며, Page Background가 있으면 스토어 상단
+  배경으로 적용됩니다. 보고서에 원본 아트워크가
   포함되므로 공유할 때 주의하세요.
 - `--output FILE`은 어떤 출력 형식이든 보고서를 `FILE`에 기록합니다.
   파일에 쓸 수 없으면 종료 코드 2로 끝납니다.
@@ -335,8 +382,8 @@ python3 steam_release_doctor.py check build/windows \
   바뀌지 않습니다.
 - 새 검사와 새 옵션은 마이너 릴리스에서 추가될 수 있습니다.
 - 기존 검사의 심각도가 바뀌는 경우 CHANGELOG에 명시합니다.
-- 검사 코드 범위: 빌드 폴더 SRD001-SRD063, SteamPipe 스크립트
-  SRD100-SRD147(기준선 코드 SRD140 포함), 검사 코드 총 111종.
+- 검사 코드 범위: 빌드 폴더 SRD001-SRD086, SteamPipe 스크립트
+  SRD100-SRD147(기준선 코드 SRD140 포함), 검사 코드 총 134종.
   `[$WIN32]` 같은 플랫폼 조건은 로컬에서 평가할 수 없어, 조건부
   항목은 SRD147 info로 보고하고 무조건 적용되는 것으로 취급하지
   않습니다.
