@@ -33,7 +33,7 @@ from functools import lru_cache
 from pathlib import Path
 from urllib.parse import quote
 
-__version__ = "1.6.0"
+__version__ = "1.7.0"
 TOOL = "steam-release-doctor"
 
 MIB = 1024 * 1024
@@ -92,6 +92,9 @@ class Report:
     # part of as_dict(): the JSON schema is a stability contract.
     # None means no --assets folder was scanned.
     asset_preview: object = None
+    # Profile the artwork was scanned with ("default"/"release");
+    # drives the HTML contact-sheet labels only.
+    asset_profile: str = "default"
 
     def add(self, code, severity, path, message, hint=""):
         self.findings.append(Finding(code, severity, path, message, hint))
@@ -133,6 +136,7 @@ DEFAULTS = {
     "require_steam_api": False,
     "fail_on": "error",
     "assets": None,
+    "assets_profile": "default",
     "ai_disclosure": None,
     "require_ai_disclosure": False,
     "store_copy": None,
@@ -150,6 +154,7 @@ CONFIG_TEMPLATE = {
     "require_steam_api": False,
     "fail_on": "error",
     "assets": None,
+    "assets_profile": "default",
     "ai_disclosure": None,
     "require_ai_disclosure": False,
     "store_copy": None,
@@ -159,6 +164,7 @@ CONFIG_TEMPLATE = {
     "duplicates": False,
 }
 
+ASSETS_PROFILES = ("default", "release")
 CONFIG_PATH_KEYS = ("assets", "ai_disclosure", "scripts",
                     "store_copy", "cloud_config")
 CONFIG_BOOL_KEYS = (
@@ -417,6 +423,11 @@ def load_config(path):
                 raise ConfigError(
                     "config key 'fail_on' must be error, warning or never"
                 )
+        elif key == "assets_profile":
+            if value not in ASSETS_PROFILES:
+                raise ConfigError(
+                    "config key 'assets_profile' must be default "
+                    "or release")
         cfg[key] = value
     return cfg
 
@@ -1003,6 +1014,89 @@ DEV_MARKER_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Valve's build-review guidance says not to ship a single large
+# executable when the app is around 2 GB or more: assets should sit
+# in depot files the app reads directly instead of being unpacked
+# from the binary at launch.  The wording is approximate, so this
+# is a warning at the decimal 2 GB mark, not an error.
+SINGLE_EXECUTABLE_WARN_BYTES = 2_000_000_000
+
+# Installer packages and standalone installer / downloader programs.
+# Steam must install everything the game needs: a third-party
+# installer must not open in place of the game, and required
+# content must not be downloaded from outside Steam.  A filename
+# alone cannot prove either happens (a setup tool may only be a
+# silent InstallScript step), so these are warnings to verify.
+# Known common-redistributable installers are exempt here; they are
+# already covered by the SRD086 package estimate.
+_INSTALLER_PACKAGE_EXTS = {
+    ".msi", ".msix", ".msixbundle", ".appx", ".appxbundle",
+    ".pkg", ".dmg", ".deb", ".rpm",
+}
+_INSTALLER_PROGRAM_EXTS = {
+    "", ".exe", ".bat", ".cmd", ".ps1", ".sh", ".command",
+    ".x86", ".x86_64",
+}
+_INSTALLER_NAME_TOKENS = {
+    "setup", "websetup", "installer", "install", "uninstall",
+    "uninstaller", "downloader", "download", "bootstrap",
+    "bootstrapper", "patcher", "updater", "installwizard",
+    "setupwizard", "onlineinstaller", "installshield",
+}
+_INSTALLER_TRACE_NAMES = {
+    "setup.inx", "setup.iss", "_setup.dll", "issetup.dll",
+}
+_KNOWN_REDISTRIBUTABLE_INSTALLER_RE = re.compile(
+    r"^(?:vc_?redist.*|vcredist.*|dxsetup|dotnetfx.*|ndp\d.*"
+    r"|dotnet-runtime-.*|windowsdesktop-runtime-.*|xnafx.*"
+    r"|oalinst.*)\.(?:exe|msi)$")
+
+
+def _filename_tokens(name):
+    """Lowercase word tokens of a filename stem, splitting
+    separators and camelCase humps (``GameSetup`` -> game, setup)."""
+    stem = os.path.splitext(name)[0]
+    spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", stem)
+    spaced = re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", " ", spaced)
+    return {token.lower()
+            for token in re.split(r"[^A-Za-z0-9]+", spaced) if token}
+
+
+@lru_cache(maxsize=8192)
+def _is_external_installer_trace(name):
+    """True for installer packages and installer/downloader program
+    names, excluding known common-redistributable installers."""
+    low = name.lower()
+    if _KNOWN_REDISTRIBUTABLE_INSTALLER_RE.match(low):
+        return False
+    if low in _INSTALLER_TRACE_NAMES:
+        return True
+    if re.fullmatch(r"unins\d+\.(?:exe|dat)", low):
+        return True
+    ext = os.path.splitext(low)[1]
+    if ext in _INSTALLER_PACKAGE_EXTS:
+        return True
+    if ext not in _INSTALLER_PROGRAM_EXTS:
+        return False
+    return bool(_filename_tokens(name) & _INSTALLER_NAME_TOKENS)
+
+
+def _is_huge_executable(path, name, size):
+    """True for a launchable binary at/over the single-executable
+    review threshold.  A huge data file or DLL is not this finding:
+    only the executable itself packing the whole app is."""
+    if size < SINGLE_EXECUTABLE_WARN_BYTES:
+        return False
+    low = name.lower()
+    ext = os.path.splitext(low)[1]
+    if ext == ".exe":
+        info = parse_pe(path)
+        return info.machine is not None and info.error is None \
+            and not info.is_dll
+    if ext in ("", ".x86", ".x86_64"):
+        return sniff_executable(path) is not None
+    return False
+
 # Content patterns for leaked secrets.  Only the pattern *kind* is ever
 # reported -- never the matched value.
 #
@@ -1539,6 +1633,29 @@ def _check_file(report, cfg, entry, executables, pe_files, steam_libs):
                    "file is %.1f MiB, over the %.1f MiB single-file budget"
                    % (entry.size / MIB, cfg["max_file_mb"]),
                    "Check for uncompressed media or raise max_file_mb.")
+
+    if _is_huge_executable(entry.abspath, name, entry.size):
+        report.add("SRD087", "warning", rel,
+                   "single executable is %.2f GiB, around or over "
+                   "Valve's 2 GB build-review guidance"
+                   % (entry.size / (1024 * MIB),),
+                   "Do not pack the whole app into the executable: "
+                   "ship assets as depot files the game reads "
+                   "directly, without temporarily unpacking them "
+                   "at launch.")
+
+    if _is_external_installer_trace(name):
+        report.add("SRD088", "warning", rel,
+                   "possible external installer/downloader trace "
+                   "in the build",
+                   "Steam must install everything the game needs: "
+                   "do not make players run a separate installer "
+                   "or download required content outside Steam. "
+                   "Declare common redistributables or use a "
+                   "silent InstallScript for dependencies; if "
+                   "this is only such a silent step or a tool "
+                   "that never opens in place of the game, "
+                   "suppress it with a baseline.")
 
     if DEV_MARKER_RE.search(name):
         report.add("SRD024", "warning", rel,
@@ -2420,10 +2537,20 @@ OPTIONAL_ASSET_SPECS = {
 }
 ALL_ASSET_SPECS = dict(ASSET_SPECS)
 ALL_ASSET_SPECS.update(OPTIONAL_ASSET_SPECS)
+# The "release" assets profile (--assets-profile release) treats
+# Valve's remaining Required artwork as mandatory: on top of the
+# capsules, library artwork and 5+ screenshots that are always
+# required, a missing Shortcut Icon, App Icon or Event Cover is an
+# SRD025 error; a corrupt or wrong-format file does not count as
+# present.  The default profile keeps the historical present-only
+# behaviour for these slots.  Page Background, Bundle
+# Header, Event Header and the Mac icon stay optional in both.
+RELEASE_REQUIRED_ASSET_SLOTS = ("shortcut_icon", "app_icon",
+                                "event_cover")
 # Shortcut / Mac icons accept either of two square sizes and use
 # container formats, so they cannot live in the single-size spec
-# tables above. Like the optional artwork they are checked only
-# when present: a missing icon is not reported here.
+# tables above. They are checked when present; a missing icon is
+# reported only for the shortcut slot under the release profile.
 ICON_ASSET_SLOTS = ("shortcut_icon", "mac_icon")
 ICON_ASSET_SIZES = ((256, 256), (512, 512))
 ICON_EXTS = {".ico", ".icns"}
@@ -4123,18 +4250,32 @@ def _file_digest(path):
 
 
 
-def _asset_preview_required(slot):
+def _asset_preview_label(slot, profile="default"):
+    label = ASSET_PREVIEW_LABELS[slot]
+    if profile == "release" \
+            and slot in RELEASE_REQUIRED_ASSET_SLOTS:
+        label = label.replace(" (optional)", "")
+    return label
+
+
+def _asset_preview_required(slot, profile="default"):
     if slot == "logo":
         return "1280 wide and/or 720 tall, transparent PNG"
     if slot == "screenshot":
         return "at least 1920x1080, 16:9, at least 5"
+    release_required = profile == "release" \
+        and slot in RELEASE_REQUIRED_ASSET_SLOTS
     if slot == "shortcut_icon":
+        if release_required:
+            return "256x256 or 512x512 ICO/PNG"
         return "optional; 256x256 or 512x512 ICO/PNG when present"
     if slot == "mac_icon":
         return "optional; 256x256 or 512x512 ICNS when present"
     want_w, want_h = ALL_ASSET_SPECS[slot]
     if slot in OPTIONAL_ASSET_SPECS:
         suffix = ", JPG" if slot == "app_icon" else ""
+        if release_required:
+            return "%dx%d%s" % (want_w, want_h, suffix)
         return "optional; %dx%d%s when present" % (
             want_w, want_h, suffix)
     return "%dx%d" % (want_w, want_h)
@@ -4375,7 +4516,16 @@ def _icns_info(path, size):
 def _check_icon_asset(report, slot, full, rel, ext, size):
     """Check one shortcut/Mac icon (present-only). Size problems
     reuse SRD026 and format/corruption problems SRD032, matching
-    the other artwork slots."""
+    the other artwork slots.
+
+    Returns True only when the file is a readable icon in an
+    accepted format, i.e. it counts toward the slot.  A corrupt
+    or wrong-format file (garbage PNG/ICO, a .gif, JPEG bytes
+    under a .png name) returns False, so under the release
+    profile it also leaves the required Shortcut Icon missing
+    (SRD025) instead of silently satisfying it with a warning.
+    A readable icon of the wrong size still counts: SRD026
+    already errors on it, as with the other artwork slots."""
     label = "shortcut icon" if slot == "shortcut_icon" \
         else "Mac icon"
     if slot == "shortcut_icon" and ext == ".png":
@@ -4389,7 +4539,7 @@ def _check_icon_asset(report, slot, full, rel, ext, size):
             report.asset_preview.append(_asset_preview_entry(
                 slot, full, rel, size,
                 status="corrupt or unreadable", embed=False))
-            return
+            return False
         if info.format != "png":
             report.add("SRD032", "warning", rel,
                        "shortcut icon format is %s; Steam shortcut "
@@ -4408,7 +4558,8 @@ def _check_icon_asset(report, slot, full, rel, ext, size):
         report.asset_preview.append(_asset_preview_entry(
             slot, full, rel, size, info=info, status=status,
             embed=info.format == "png"))
-        return
+        return info.format == "png" and info.width > 0 \
+            and info.height > 0
     want_ext = ".ico" if slot == "shortcut_icon" else ".icns"
     if ext != want_ext:
         report.add("SRD032", "warning", rel,
@@ -4424,7 +4575,7 @@ def _check_icon_asset(report, slot, full, rel, ext, size):
         report.asset_preview.append(_asset_preview_entry(
             slot, full, rel, size,
             status="unsupported format %s" % ext, embed=False))
-        return
+        return False
     icon = _ico_info(full, size) if slot == "shortcut_icon" \
         else _icns_info(full, size)
     if icon is None:
@@ -4437,7 +4588,7 @@ def _check_icon_asset(report, slot, full, rel, ext, size):
         report.asset_preview.append(_asset_preview_entry(
             slot, full, rel, size,
             status="corrupt or unreadable", embed=False))
-        return
+        return False
     for problem in icon.problems:
         report.add("SRD032", "warning", rel,
                    "%s %s" % (label, problem),
@@ -4468,6 +4619,9 @@ def _check_icon_asset(report, slot, full, rel, ext, size):
     report.asset_preview.append(_asset_preview_entry(
         slot, full, rel, size, info=preview_info, status=status,
         embed=False))
+    # A container whose every entry is damaged holds no usable
+    # icon, so it does not count toward the slot either.
+    return bool(icon.entries)
 
 
 def _achievement_icon_name(filename, parent_parts):
@@ -4631,7 +4785,10 @@ def _finish_achievement_icons(report, records):
                        "one also defeats the locked look.")
 
 
-def scan_assets(assets_dir, report):
+def scan_assets(assets_dir, report, profile="default"):
+    if profile not in ASSETS_PROFILES:
+        raise ValueError("unknown assets profile: %r" % (profile,))
+    report.asset_profile = profile
     root = Path(assets_dir)
     found = {slot: [] for slot in
              list(ALL_ASSET_SPECS) + ["logo", "screenshot"]
@@ -4744,16 +4901,21 @@ def scan_assets(assets_dir, report):
             # Shortcut/Mac icons: an .ico/.icns extension names
             # the slot by itself (game.ico, game.icns); PNG and
             # wrong-format icons are recognised by name instead.
-            # Present-only: absent icons are never reported.
+            # Absent icons are reported only for the shortcut
+            # slot under the release profile (below).
             icon_slot = classify_asset(filename, parent_parts)
             if icon_slot not in ICON_ASSET_SLOTS:
                 icon_slot = {".ico": "shortcut_icon",
                              ".icns": "mac_icon"}.get(ext)
             if icon_slot is not None:
-                found[icon_slot].append(rel)
-                _check_icon_asset(
-                    report, icon_slot, full, rel, ext,
-                    file_stat.st_size)
+                # Only a readable icon in an accepted format
+                # counts toward the slot; a corrupt or
+                # wrong-format shortcut icon leaves the release
+                # profile's required slot missing (SRD025).
+                if _check_icon_asset(
+                        report, icon_slot, full, rel, ext,
+                        file_stat.st_size):
+                    found[icon_slot].append(rel)
                 continue
             # Images named after the trailer (trailer_thumbnail.jpg)
             # and documents about it (trailer_notes.txt) are not
@@ -4814,6 +4976,9 @@ def scan_assets(assets_dir, report):
                            + ("; it does not count toward the "
                               "required assets"
                               if slot not in OPTIONAL_ASSET_SPECS
+                              or (profile == "release"
+                                  and slot in
+                                  RELEASE_REQUIRED_ASSET_SLOTS)
                               else ""),
                            "Re-export as PNG or JPEG and check the file "
                            "opens in an image viewer.")
@@ -4886,6 +5051,28 @@ def scan_assets(assets_dir, report):
                    "only %d screenshot(s); Steam requires at least 5"
                    % len(found["screenshot"]),
                    "Add gameplay screenshots at 1920x1080 or larger.")
+    if profile == "release":
+        for slot in RELEASE_REQUIRED_ASSET_SLOTS:
+            if found[slot]:
+                continue
+            if slot == "shortcut_icon":
+                report.add(
+                    "SRD025", "error", "",
+                    "missing required shortcut icon artwork "
+                    "(256x256 or 512x512 ICO/PNG)",
+                    "Add a shortcut icon at 256x256 or 512x512 "
+                    "as ICO or PNG.")
+            else:
+                want_w, want_h = ALL_ASSET_SPECS[slot]
+                suffix = ", JPG" if slot == "app_icon" else ""
+                report.add(
+                    "SRD025", "error", "",
+                    "missing required %s artwork (%dx%d%s)"
+                    % (slot.replace("_", " "), want_w, want_h,
+                       suffix),
+                    "Add a %s image at exactly %dx%d%s."
+                    % (slot.replace("_", " "), want_w, want_h,
+                       suffix))
     if not trailers:
         report.add("SRD044", "info", "",
                    "no trailer found in the artwork folder; Steam "
@@ -5039,6 +5226,47 @@ _DISCLOSURE_GUARDRAILS = re.compile(
     r"guardrail|filter|moderat|block|prevent|restrict|illegal|"
     r"prohibit|review|검열|필터|차단|방지|불법|제한|검토")
 
+# Efficiency tools (coding assistants and the like) are outside the
+# survey's focus: only AI content shipped with the game and consumed
+# by players is.  A draft that says AI was used only that way is a
+# valid "none" answer.
+_DISCLOSURE_EFFICIENCY_ONLY = re.compile(
+    r"\bonly\b[^.\n]{0,60}?\b(?:coding|code|programming|development|"
+    r"developer|efficiency|productivity)\b[^.\n]{0,40}?\b(?:assistant|"
+    r"tool|tools|copilot)\b"
+    r"|\b(?:coding|code)\s+assistant\b[^.\n]{0,60}?\bonly\b"
+    r"|\befficiency\s+tools?\s+only\b"
+    r"|코딩\s*(?:보조|어시스턴트)[^.\n]{0,30}?(?:만|전용)"
+    r"|개발\s*(?:효율|보조)\s*도구[^.\n]{0,20}?(?:만|전용)")
+
+# Content kinds Valve names for the survey (artwork, sound, narrative,
+# localization, ...).  An affirmed category should say which kind.
+_DISCLOSURE_CONTENT_KINDS = re.compile(
+    r"artwork|art|texture|image|sprite|icon|model|animation|"
+    r"sound|audio|music|voice|dialogue|narrative|story|text|"
+    r"locali[sz]ation|translation|level|map|character|background|"
+    r"아트|텍스처|이미지|스프라이트|아이콘|모델|애니메이션|"
+    r"사운드|오디오|음악|음성|대사|내러티브|스토리|텍스트|"
+    r"현지화|번역|레벨|맵|캐릭터|배경")
+
+_DISCLOSURE_EXTERNAL_SERVICE = re.compile(
+    r"external\s+(?:service|api|server|provider)|third[-\s]?party\s+"
+    r"(?:service|api|server|provider)|cloud\s+(?:service|api)|"
+    r"api\s+(?:call|cost|fee|charge)|per[-\s]?(?:call|request|token)\s+"
+    r"(?:cost|fee|charge)|ongoing\s+(?:cost|fee|charge)|"
+    r"외부\s*(?:서비스|api|서버)|클라우드\s*(?:서비스|api)|"
+    r"지속\s*비용|호출\s*비용")
+_DISCLOSURE_STEAM_PAYMENT = re.compile(
+    r"steam[^.\n]{0,40}?(?:payment|billing|charge|checkout)|"
+    r"charged?\s+(?:through|via)\s+steam|included\s+in\s+the\s+"
+    r"(?:price|purchase)|microtransaction|subscription|\bdlc\b|"
+    r"스팀\s*(?:결제|과금)|가격에\s*포함|마이크로트랜잭션|구독|"
+    r"유료\s*dlc")
+_DISCLOSURE_ADULT_LIVE = re.compile(
+    r"adult[-\s]?only\s+sexual|sexual\s+content[^.\n]{0,40}?"
+    r"adult[-\s]?only|성인\s*전용[^.\n]{0,20}?성적|"
+    r"성적\s*콘텐츠[^.\n]{0,20}?성인\s*전용")
+
 
 def _check_disclosure_declaration(body, path, report):
     low = body.lower().replace("–", "-").replace("—", "-")
@@ -5060,6 +5288,8 @@ def _check_disclosure_declaration(body, path, report):
                 affirmed.add(name)
                 answered.add(name)
     none_declared = bool(_DISCLOSURE_NONE.search(low))
+    if not affirmed and _DISCLOSURE_EFFICIENCY_ONLY.search(low):
+        none_declared = True
     if not answered and not none_declared:
         report.add("SRD036", "warning", str(path),
                    "AI disclosure does not state pre-generated, "
@@ -5086,12 +5316,36 @@ def _check_disclosure_declaration(body, path, report):
                        "describe the AI-generated content",
                        "Say what was generated, with what, and how it "
                        "was edited or checked.")
+    if affirmed and not _DISCLOSURE_CONTENT_KINDS.search(low):
+        report.add("SRD036", "warning", str(path),
+                   "AI disclosure does not name the kind of "
+                   "AI-generated content (artwork, sound, narrative, "
+                   "localization, ...)",
+                   "Valve asks what players will consume; name the "
+                   "content kind for each affirmed category.")
     if "live" in affirmed and not _DISCLOSURE_GUARDRAILS.search(low):
         report.add("SRD036", "warning", str(path),
                    "AI disclosure declares live-generated content but "
                    "describes no guardrails against illegal generation",
                    "Steam's Content Survey requires the guardrails to "
                    "be described for live-generated content.")
+    if "live" in affirmed and _DISCLOSURE_EXTERNAL_SERVICE.search(low) \
+            and not _DISCLOSURE_STEAM_PAYMENT.search(low):
+        report.add("SRD036", "warning", str(path),
+                   "AI disclosure uses an external service for "
+                   "live-generated content but does not say how its "
+                   "ongoing cost is charged",
+                   "Valve requires access to be managed and charged "
+                   "through Steam payment methods (price, "
+                   "microtransactions, subscription, or DLC).")
+    if "live" in affirmed and _DISCLOSURE_ADULT_LIVE.search(low):
+        report.add("SRD036", "warning", str(path),
+                   "AI disclosure declares live-generated adult-only "
+                   "sexual content, which Steam does not currently "
+                   "allow to ship",
+                   "Remove the live-generated adult-only sexual "
+                   "content or confirm current Steam policy before "
+                   "submitting.")
 
 
 # ---------------------------------------------------------------------------
@@ -5139,6 +5393,17 @@ _STORE_COPY_LABELS = {
     "anticheat": "anti_cheat", "안티치트": "anti_cheat",
     "legal lines": "legal", "legal": "legal",
     "법적 고지": "legal", "법률 고지": "legal",
+    "platforms": "platforms", "platform": "platforms",
+    "supported platforms": "platforms",
+    "플랫폼": "platforms", "지원 플랫폼": "platforms",
+    "languages": "languages", "language": "languages",
+    "supported languages": "languages",
+    "언어": "languages", "지원 언어": "languages",
+    "system requirements": "sysreq",
+    "system requirement": "sysreq",
+    "minimum system requirements": "sysreq",
+    "시스템 요구 사항": "sysreq", "시스템 요구사항": "sysreq",
+    "최소 사양": "sysreq", "권장 사양": "sysreq",
 }
 
 _STORE_COPY_PRICE = re.compile(
@@ -5342,7 +5607,383 @@ def _check_disclosures(path, sections, report, build_names):
                        "build.")
 
 
-def check_store_copy(path, report, build_names=()):
+# ---------------------------------------------------------------------------
+# Platform / architecture / language cross-checks (SRD089-SRD091)
+#
+# The store page declares supported platforms, languages and system
+# requirements in Steamworks fields the build cannot see, so the
+# --store-copy draft may repeat them in Platforms / Languages /
+# System requirements sections.  When present they are crossed
+# against the executables actually in the build (PE = Windows,
+# ELF = Linux, Mach-O = macOS) and, for languages, against build
+# filenames.  Depot OS/language assignment lives in App Admin and
+# is not in the VDF scripts, so this judges the build folder only.
+# Filename language evidence is a convention, not proof, so a
+# declared language with no matching filename is information only.
+
+_PLATFORM_PATTERNS = (
+    ("Windows", re.compile(
+        r"\bwindows\b|\bwin(?:32|64)\b|윈도우", re.IGNORECASE)),
+    ("macOS", re.compile(
+        r"\bmac\s?os\b|\bos\s?x\b|\bosx\b|\bmacintosh\b|맥\s?os|"
+        r"(?<![A-Za-z])mac(?![A-Za-z])", re.IGNORECASE)),
+    ("Linux", re.compile(
+        r"\blinux\b|\bsteam\s?os\b|리눅스", re.IGNORECASE)),
+)
+_PLATFORM_OF_KIND = {"pe": "Windows", "elf": "Linux", "macho": "macOS"}
+_PE_ARCH = {0x014C: "x86", 0x8664: "x86-64", 0xAA64: "arm64",
+            0x01C0: "arm", 0x01C4: "arm"}
+_ELF_ARCH = {3: "x86", 62: "x86-64", 183: "arm64", 40: "arm",
+             243: "riscv64"}
+_MACHO_ARCH = {7: "x86", 0x01000007: "x86-64", 12: "arm",
+               0x0100000C: "arm64"}
+_ARCH_64 = {"x86-64", "arm64", "riscv64"}
+_ARCH_32 = {"x86", "arm"}
+
+
+def _macho_cpu_types(path):
+    """CPU types of a Mach-O (one per fat slice), or None."""
+    if not _is_regular_file(path):
+        return None
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(8192)
+    except OSError:
+        return None
+    if len(head) < 8:
+        return None
+    magic = head[:4]
+    if magic in _MACHO_THIN_32 or magic in _MACHO_THIN_64:
+        endian = (_MACHO_THIN_32.get(magic)
+                  or _MACHO_THIN_64.get(magic))
+        return [struct.unpack_from(endian + "I", head, 4)[0]]
+    if magic not in _MACHO_FAT:
+        return None
+    endian, entry_size = _MACHO_FAT[magic]
+    (count,) = struct.unpack_from(endian + "I", head, 4)
+    if count == 0 or count > 256:
+        return None
+    if len(head) < 8 + count * entry_size:
+        return None
+    return [struct.unpack_from(endian + "I", head,
+                                8 + index * entry_size)[0]
+            for index in range(count)]
+
+
+def _build_executable_inventory(entries):
+    """[(rel, platform, {arch, ...})] for launchable binaries.
+
+    Mirrors the build-folder classification: a .exe must parse as
+    a non-DLL PE, extensionless/.x86/.x86_64 files must sniff as
+    ELF or Mach-O, and a shebang launcher directly inside
+    <name>.app/Contents/MacOS counts as macOS with unknown arch.
+    Binaries in flagged residue folders do not count.
+    """
+    inventory = []
+    for entry in entries or ():
+        if getattr(entry, "in_flagged_dir", False):
+            continue
+        low = entry.name.lower()
+        ext = os.path.splitext(low)[1]
+        if ext == ".exe":
+            info = parse_pe(entry.abspath)
+            if not info.error and not info.is_dll:
+                arch = _PE_ARCH.get(info.machine)
+                inventory.append((entry.rel, "Windows",
+                                  {arch} if arch else set()))
+            continue
+        if ext and not low.endswith((".x86_64", ".x86")):
+            continue
+        sniffed = sniff_executable(entry.abspath)
+        if sniffed is not None:
+            kind, arch = sniffed
+            archs = set()
+            if kind == "pe":
+                mapped = _PE_ARCH.get(arch)
+                archs = {mapped} if mapped else set()
+            elif kind == "elf" and isinstance(arch, tuple):
+                mapped = _ELF_ARCH.get(arch[1])
+                archs = {mapped} if mapped else set()
+            elif kind == "macho":
+                archs = {_MACHO_ARCH[cpu] for cpu in
+                         (_macho_cpu_types(entry.abspath) or [])
+                         if cpu in _MACHO_ARCH}
+            inventory.append((entry.rel, _PLATFORM_OF_KIND[kind],
+                              archs))
+            continue
+        rel_low = entry.rel.lower()
+        marker = ".app/contents/macos/"
+        if marker in rel_low and "/" not in \
+                rel_low.split(marker, 1)[1] \
+                and os.name != "nt" \
+                and os.access(entry.abspath, os.X_OK):
+            try:
+                with open(entry.abspath, "rb") as fh:
+                    if fh.read(2) == b"#!":
+                        inventory.append((entry.rel, "macOS", set()))
+            except OSError:
+                pass
+    return inventory
+
+
+# (canonical name, draft aliases, build-filename tokens).  Short
+# codes that are also ordinary filename words (it/no/id) are kept
+# out of the token list so they cannot "prove" a language.
+_STORE_LANGUAGES = (
+    ("English", ("english", "영어"), ("english", "en", "eng")),
+    ("Korean", ("korean", "한국어"), ("korean", "ko", "kor")),
+    ("Japanese", ("japanese", "일본어"), ("japanese", "ja", "jpn")),
+    ("Simplified Chinese",
+     ("simplified chinese", "chinese simplified", "schinese",
+      "중국어 간체", "간체 중국어"),
+     ("schinese", "zh-cn", "zh_cn", "zh-hans")),
+    ("Traditional Chinese",
+     ("traditional chinese", "chinese traditional", "tchinese",
+      "중국어 번체", "번체 중국어"),
+     ("tchinese", "zh-tw", "zh_tw", "zh-hant")),
+    ("German", ("german", "deutsch", "독일어"),
+     ("german", "de", "deu")),
+    ("French", ("french", "français", "프랑스어"),
+     ("french", "fr", "fra")),
+    ("Spanish", ("spanish", "español", "스페인어"),
+     ("spanish", "es", "spa")),
+    ("Latin American Spanish",
+     ("latin american spanish", "spanish latin america",
+      "latam spanish", "중남미 스페인어"),
+     ("es-419", "es_419", "latam")),
+    ("Italian", ("italian", "italiano", "이탈리아어"),
+     ("italian", "ita")),
+    ("Portuguese", ("portuguese", "português", "포르투갈어"),
+     ("portuguese", "pt", "por")),
+    ("Brazilian Portuguese",
+     ("brazilian portuguese", "portuguese brazil",
+      "브라질 포르투갈어"),
+     ("pt-br", "pt_br", "brazilian")),
+    ("Russian", ("russian", "русский", "러시아어"),
+     ("russian", "ru", "rus")),
+    ("Polish", ("polish", "polski", "폴란드어"),
+     ("polish", "pl", "pol")),
+    ("Turkish", ("turkish", "türkçe", "터키어"),
+     ("turkish", "tr", "tur")),
+    ("Dutch", ("dutch", "nederlands", "네덜란드어"),
+     ("dutch", "nl", "nld")),
+    ("Swedish", ("swedish", "svenska", "스웨덴어"),
+     ("swedish", "sv", "swe")),
+    ("Danish", ("danish", "dansk", "덴마크어"),
+     ("danish", "da", "dan")),
+    ("Norwegian", ("norwegian", "norsk", "노르웨이어"),
+     ("norwegian", "nor")),
+    ("Finnish", ("finnish", "suomi", "핀란드어"),
+     ("finnish", "fi", "fin")),
+    ("Czech", ("czech", "čeština", "체코어"),
+     ("czech", "cs", "ces")),
+    ("Hungarian", ("hungarian", "magyar", "헝가리어"),
+     ("hungarian", "hu", "hun")),
+    ("Romanian", ("romanian", "română", "루마니아어"),
+     ("romanian", "ro", "ron")),
+    ("Bulgarian", ("bulgarian", "български", "불가리아어"),
+     ("bulgarian", "bg", "bul")),
+    ("Greek", ("greek", "ελληνικά", "그리스어"),
+     ("greek", "el", "ell")),
+    ("Ukrainian", ("ukrainian", "українська", "우크라이나어"),
+     ("ukrainian", "uk", "ukr")),
+    ("Thai", ("thai", "ไทย", "태국어"), ("thai", "th", "tha")),
+    ("Vietnamese", ("vietnamese", "tiếng việt", "베트남어"),
+     ("vietnamese", "vi", "vie")),
+    ("Indonesian", ("indonesian", "bahasa indonesia",
+                    "인도네시아어"),
+     ("indonesian", "ind")),
+    ("Arabic", ("arabic", "العربية", "아랍어"),
+     ("arabic", "ar", "ara")),
+    ("Hindi", ("hindi", "हिन्दी", "힌디어"), ("hindi", "hi", "hin")),
+)
+_LANGUAGE_GRADE_RE = re.compile(
+    r"\(.*?\)|full\s+audio|interface|subtitles?|음성|자막|"
+    r"인터페이스|부분|일부", re.IGNORECASE)
+
+
+def _parse_declared_languages(text):
+    """(declared canonical names, unknown chunks, duplicates)."""
+    declared, unknown, duplicates = [], [], []
+    for chunk in re.split(r"[,;\n]", text or ""):
+        cleaned = _LANGUAGE_GRADE_RE.sub(" ", chunk)
+        cleaned = " ".join(cleaned.split()).strip(" -*•\t:–—")
+        if not cleaned:
+            continue
+        low = cleaned.casefold()
+        match = None
+        for canonical, aliases, _tokens in _STORE_LANGUAGES:
+            if low in aliases or any(
+                    low.startswith(alias + suffix)
+                    for alias in aliases
+                    for suffix in (" ", ":", "-", "–")):
+                match = canonical
+                break
+        if match is None:
+            unknown.append(cleaned)
+        elif match in declared:
+            duplicates.append(match)
+        else:
+            declared.append(match)
+    return declared, unknown, duplicates
+
+
+def _check_platform_cross(path, sections, report, build_entries):
+    inventory = _build_executable_inventory(build_entries)
+    by_platform = {}
+    for rel, platform, archs in inventory:
+        slot = by_platform.setdefault(platform,
+                                      {"archs": set(), "rels": []})
+        slot["archs"] |= archs
+        slot["rels"].append(rel)
+
+    # --- declared platforms vs shipped executables (SRD089) ---
+    if "platforms" in sections:
+        text = sections["platforms"]
+        declared = [name for name, pattern in _PLATFORM_PATTERNS
+                    if pattern.search(text)]
+        if not declared:
+            report.add(
+                "SRD089", "warning", str(path),
+                "Platforms section names no recognised platform "
+                "(Windows / macOS / Linux)",
+                "List the platforms the store page will declare, "
+                "or remove the section.")
+        elif inventory:
+            for platform in declared:
+                if platform not in by_platform:
+                    report.add(
+                        "SRD089", "warning", str(path),
+                        "store copy declares %s but the build "
+                        "ships no %s executable" % (platform,
+                                                    platform),
+                        "Ship the %s build, or remove %s from "
+                        "the declared platforms."
+                        % (platform, platform))
+            for platform in sorted(by_platform):
+                if platform not in declared:
+                    report.add(
+                        "SRD089", "info", str(path),
+                        "build ships a %s executable (%s) but "
+                        "the declared platforms do not list %s"
+                        % (platform,
+                           by_platform[platform]["rels"][0],
+                           platform),
+                        "Declare %s, or confirm the file is a "
+                        "tool/content binary that needs no store "
+                        "platform." % platform)
+
+    # --- system-requirements architecture claims (SRD090) ---
+    sysreq = sections.get("sysreq", "")
+    if sysreq and inventory:
+        if re.search(r"64[-\s]?(?:bit|비트)|\bx64\b|amd64",
+                     sysreq, re.IGNORECASE):
+            for platform in sorted(by_platform):
+                archs = by_platform[platform]["archs"]
+                if archs and archs <= _ARCH_32:
+                    report.add(
+                        "SRD090", "warning", str(path),
+                        "system requirements claim 64-bit but "
+                        "every %s executable is 32-bit (%s)"
+                        % (platform, ", ".join(sorted(archs))),
+                        "Ship a 64-bit %s executable, or correct "
+                        "the system requirements." % platform)
+        mac_archs = by_platform.get("macOS", {}).get("archs", set())
+        if mac_archs and re.search(
+                r"apple\s+silicon|애플\s*실리콘", sysreq,
+                re.IGNORECASE) and "arm64" not in mac_archs:
+            report.add(
+                "SRD090", "warning", str(path),
+                "system requirements claim Apple Silicon but "
+                "the macOS executable has no arm64 slice (%s)"
+                % ", ".join(sorted(mac_archs)),
+                "Ship a universal/arm64 macOS build, or "
+                "correct the system requirements.")
+        if mac_archs and re.search(
+                r"intel[-\s]based\s+mac|intel\s+mac|"
+                r"mac[^.\n]*\bintel\b", sysreq, re.IGNORECASE) \
+                and not mac_archs & {"x86", "x86-64"}:
+            report.add(
+                "SRD090", "warning", str(path),
+                "system requirements claim an Intel Mac but "
+                "the macOS executable has no Intel slice (%s)"
+                % ", ".join(sorted(mac_archs)),
+                "Ship a universal/x86-64 macOS build, or "
+                "correct the system requirements.")
+        if re.search(r"\barm64\b|\baarch64\b", sysreq,
+                     re.IGNORECASE) and not any(
+                "arm64" in slot["archs"]
+                for slot in by_platform.values()):
+            known = sorted({arch for slot in by_platform.values()
+                            for arch in slot["archs"]})
+            if known:
+                report.add(
+                    "SRD090", "warning", str(path),
+                    "system requirements claim ARM64 but no "
+                    "executable is arm64 (%s)"
+                    % ", ".join(known),
+                    "Ship an arm64 executable, or correct the "
+                    "system requirements.")
+
+    # --- declared languages (SRD091) ---
+    if "languages" in sections:
+        declared, unknown, duplicates = _parse_declared_languages(
+            sections["languages"])
+        if unknown:
+            report.add(
+                "SRD091", "warning", str(path),
+                "Languages section names unrecognised "
+                "language(s): %s" % ", ".join(unknown[:5]),
+                "Use the language names Steamworks offers; a "
+                "typo here usually means the store field will "
+                "not match the draft.")
+        if duplicates:
+            report.add(
+                "SRD091", "warning", str(path),
+                "Languages section lists %s more than once"
+                % ", ".join(sorted(set(duplicates))),
+                "List each language once; note its grade "
+                "(interface / full audio / subtitles) beside "
+                "it.")
+        if declared and "English" not in declared:
+            report.add(
+                "SRD091", "warning", str(path),
+                "declared languages do not include English",
+                "Steam requires English store copy and "
+                "interface support; add English or correct "
+                "the list.")
+        if build_entries:
+            rels = [entry.rel.lower() for entry in build_entries
+                    if not getattr(entry, "in_flagged_dir", False)]
+            tokens = set()
+            for rel in rels:
+                tokens.update(re.split(r"[^a-z0-9]+", rel))
+            missing = []
+            for canonical in declared:
+                if canonical == "English":
+                    continue
+                hints = next(tokens_ for name, _aliases, tokens_
+                             in _STORE_LANGUAGES
+                             if name == canonical)
+                found = any(
+                    hint in tokens if "-" not in hint
+                    and "_" not in hint
+                    else any(hint in rel for rel in rels)
+                    for hint in hints)
+                if not found:
+                    missing.append(canonical)
+            if missing:
+                report.add(
+                    "SRD091", "info", str(path),
+                    "no build filename mentions declared "
+                    "language(s): %s" % ", ".join(missing),
+                    "Filename evidence is only a convention; "
+                    "confirm the localization files ship in "
+                    "the depot, or baseline this finding.")
+
+
+def check_store_copy(path, report, build_names=(),
+                     build_entries=()):
     if path is None:
         return
     draft = Path(path)
@@ -5372,7 +6013,9 @@ def check_store_copy(path, report, build_names=()):
     if _store_copy_match(_STORE_COPY_PLACEHOLDER, sections,
                          copy_names + ("tags", "support", "eula",
                                        "third_party", "drm",
-                                       "anti_cheat", "legal")):
+                                       "anti_cheat", "legal",
+                                       "platforms", "languages",
+                                       "sysreq")):
         report.add("SRD065", "warning", str(path),
                    "store copy still contains TODO/TBD placeholders",
                    "Finish the draft before submitting the store "
@@ -5470,6 +6113,7 @@ def check_store_copy(path, report, build_names=()):
                    "Steam requires English store copy; add it even "
                    "when other languages are localized.")
     _check_disclosures(path, sections, report, build_names)
+    _check_platform_cross(path, sections, report, build_entries)
 
 
 # ---------------------------------------------------------------------------
@@ -6488,6 +7132,10 @@ class _DepotResult:
     sources: set = field(default_factory=set)        # final source rels
     excluded: set = field(default_factory=set)       # excluded source rels
     sizes: dict = field(default_factory=dict)        # source rel -> size
+    # Depot destination keys an InstallScript runs: a silent
+    # first-run dependency installer is the supported pattern, so
+    # it is not an external-installer trace (SRD088).
+    install_processes: set = field(default_factory=set)
 
     @property
     def file_count(self):
@@ -6701,6 +7349,7 @@ def _check_install_process(report, rel, number, value, content_files,
     if "/" not in path and path.lower() in _SYSTEM_PROCESS_NAMES:
         return
     if _path_key(path) in depot.mapped:
+        depot.install_processes.add(_path_key(path))
         return
     actual = [candidate for candidate in content_files
               if _path_key(candidate) == _path_key(path)]
@@ -6892,6 +7541,43 @@ def _check_depot_final_set(report, result, depot_id, script_name,
                        "Modern macOS cannot run 32-bit code at "
                        "all; rebuild as 64-bit (x86_64 and/or "
                        "arm64) before uploading.")
+        if is_regular and any(
+                _is_huge_executable(
+                    path, candidate, content_files[src_rel][1])
+                for candidate in [name] + dest_names):
+            report.add("SRD087", "warning", src_rel,
+                       "single executable mapped into depot %s is "
+                       "%.2f GiB, around or over Valve's 2 GB "
+                       "build-review guidance"
+                       % (depot_id,
+                          content_files[src_rel][1] / (1024 * MIB)),
+                       "Do not pack the whole app into the "
+                       "executable: ship assets as depot files "
+                       "the game reads directly, without "
+                       "temporarily unpacking them at launch.")
+        # An installer an InstallScript runs is the supported
+        # silent first-run pattern, not an external-installer
+        # trace; a copy mapped anywhere else still counts.
+        trace_dests = [
+            dest for dest, dest_name in zip(dests, dest_names)
+            if _is_external_installer_trace(dest_name)
+            and _path_key(dest) not in result.install_processes]
+        source_trace = _is_external_installer_trace(name) and not any(
+            _path_key(dest) in result.install_processes
+            for dest in dests)
+        if trace_dests or source_trace:
+            report.add("SRD088", "warning", src_rel,
+                       "possible external installer/downloader "
+                       "trace is mapped into depot %s" % depot_id,
+                       "Steam must install everything the game "
+                       "needs: do not make players run a separate "
+                       "installer or download required content "
+                       "outside Steam. Declare common "
+                       "redistributables or use a silent "
+                       "InstallScript for dependencies; if this "
+                       "is only such a silent step or a tool that "
+                       "never opens in place of the game, "
+                       "suppress it with a baseline.")
         if is_regular and content_files[src_rel][1] == 0 \
                 and ext not in (".exe", ".dll") \
                 and not dest_exts.intersection((".exe", ".dll")):
@@ -7273,9 +7959,6 @@ def _check_depot(report, depot_node, depot_id, script_name, script_dir,
                        "Depot paths land on Windows filesystems; "
                        "rename the file or folder to a portable "
                        "name.")
-    _check_depot_final_set(report, result, depot_id, script_name,
-                           content_files, scan_content)
-
     # --- FileProperties ----------------------------------------------
     for props in depot_node.named("FileProperties"):
         if props.conditional:
@@ -7408,6 +8091,11 @@ def _check_depot(report, depot_node, depot_id, script_name, script_dir,
             continue
         _check_install_script(report, install_node.value, content_root,
                               content_files, result, script_name)
+
+    # Final-set checks run last so InstallScript processes are
+    # known when judging installer traces (SRD088).
+    _check_depot_final_set(report, result, depot_id, script_name,
+                           content_files, scan_content)
     return result
 
 
@@ -7969,6 +8657,13 @@ RULE_DESCRIPTIONS = {
     "SRD085": "DRM or anti-cheat disclosure names no service",
     "SRD086": "Redistributable package may need declaring "
               "(VC++ / DirectX / .NET)",
+    "SRD087": "Single executable is around or over 2 GB",
+    "SRD088": "Possible external installer/downloader trace",
+    "SRD089": "Declared platforms do not match shipped executables",
+    "SRD090": "System-requirements architecture does not match "
+              "shipped executables",
+    "SRD091": "Declared languages problem or no matching "
+              "localization files",
     "SRD100": "SteamPipe script could not be parsed",
     "SRD101": "SteamPipe script root key is wrong",
     "SRD102": "AppID is missing or invalid",
@@ -8289,10 +8984,11 @@ def _asset_preview_ratio(slot):
     return want_w, want_h
 
 
-def _asset_preview_frame(slot, entry, var, omitted):
+def _asset_preview_frame(slot, entry, var, omitted,
+                         profile="default"):
     """Contact-sheet frame; var names a CSS variable holding the
     single embedded copy of the image (shared with the mockups)."""
-    label = ASSET_PREVIEW_LABELS[slot]
+    label = _asset_preview_label(slot, profile)
     rel = entry["rel"] if entry else ""
     alt = "%s preview: %s" % (label, rel) if rel else label
     want_w, want_h = _asset_preview_ratio(slot)
@@ -8554,6 +9250,7 @@ def _html_asset_preview(report):
     inventory = report.asset_preview
     if inventory is None:
         return ""
+    profile = getattr(report, "asset_profile", "default")
     by_slot = {slot: [] for slot in ASSET_PREVIEW_SLOTS}
     for entry in inventory:
         if entry.get("slot") in by_slot:
@@ -8599,7 +9296,7 @@ def _html_asset_preview(report):
         screenshot_reps.append((entry, var, omitted))
     cards = []
     for slot in ASSET_PREVIEW_SLOTS:
-        label = ASSET_PREVIEW_LABELS[slot]
+        label = _asset_preview_label(slot, profile)
         entries = by_slot[slot]
         if slot == "screenshot":
             shown = entries[:ASSET_PREVIEW_MAX_SCREENSHOTS]
@@ -8607,8 +9304,11 @@ def _html_asset_preview(report):
         else:
             shown, hidden = entries, 0
         if not shown:
-            if slot in OPTIONAL_ASSET_SPECS \
-                    or slot in ICON_ASSET_SLOTS:
+            if (slot in OPTIONAL_ASSET_SPECS
+                    or slot in ICON_ASSET_SLOTS) \
+                    and not (profile == "release"
+                             and slot in
+                             RELEASE_REQUIRED_ASSET_SLOTS):
                 continue  # optional: no missing card
             cards.append(
                 '<article class="asset-card asset-card-missing">'
@@ -8616,8 +9316,9 @@ def _html_asset_preview(report):
                 '<p class="asset-status asset-status-bad">Missing</p>'
                 '<p class="asset-meta">Required: %s</p></article>'
                 % (html.escape(label),
-                   _asset_preview_frame(slot, None, None, "missing"),
-                   html.escape(_asset_preview_required(slot))))
+                   _asset_preview_frame(slot, None, None, "missing",
+                                    profile),
+                   html.escape(_asset_preview_required(slot, profile))))
             continue
         for entry in shown:
             var, omitted = embedded[id(entry)]
@@ -8632,7 +9333,7 @@ def _html_asset_preview(report):
                          if entry.get("size") else "unknown size")
             meta = "%s, %s, %s; required: %s" % (
                 actual, entry.get("format") or "unknown format",
-                size_text, _asset_preview_required(slot))
+                size_text, _asset_preview_required(slot, profile))
             omitted_note = ""
             if var is None and omitted:
                 omitted_note = (
@@ -8644,7 +9345,8 @@ def _html_asset_preview(report):
                 '<p class="asset-status %s">%s</p>'
                 '<p class="asset-meta">%s</p>%s</article>'
                 % (html.escape(label),
-                   _asset_preview_frame(slot, entry, var, omitted),
+                   _asset_preview_frame(slot, entry, var, omitted,
+                                       profile),
                    html.escape(entry.get("rel") or "-"),
                    status_class, html.escape(status),
                    html.escape(meta), omitted_note))
@@ -9040,7 +9742,8 @@ COMPLETION_COMMANDS = ("check", "check-scripts", "init-config", "completion")
 COMPLETION_SHELLS = ("bash", "zsh", "fish")
 COMPLETION_OPTIONS = {
     "check": (
-        "--assets", "--ai-disclosure", "--store-copy", "--cloud-config",
+        "--assets", "--assets-profile",
+        "--ai-disclosure", "--store-copy", "--cloud-config",
         "--require-ai-disclosure",
         "--no-require-ai-disclosure",
         "--config", "--format", "--fail-on", "--max-file-mb",
@@ -9060,7 +9763,8 @@ COMPLETION_OPTIONS = {
 }
 # Options that take a value (everything else above is a plain flag).
 COMPLETION_VALUE_OPTIONS = frozenset((
-    "--assets", "--ai-disclosure", "--store-copy", "--cloud-config",
+    "--assets", "--assets-profile",
+    "--ai-disclosure", "--store-copy", "--cloud-config",
     "--config", "--format", "--fail-on",
     "--max-file-mb", "--max-total-mb", "--expect-exe", "--ignore",
     "--scripts", "--baseline", "--write-baseline", "--output",
@@ -9094,6 +9798,10 @@ def render_completion(shell):
             "        --fail-on)",
             "            COMPREPLY=( $(compgen -W "
             "\"error warning never\" -- \"$cur\") )",
+            "            return 0 ;;",
+            "        --assets-profile)",
+            "            COMPREPLY=( $(compgen -W "
+            "\"default release\" -- \"$cur\") )",
             "            return 0 ;;",
             "    esac",
             "    if [ \"$COMP_CWORD\" -eq 1 ]; then",
@@ -9134,11 +9842,12 @@ def render_completion(shell):
             "#compdef %s" % TOOL,
             "# zsh completion for %s" % TOOL,
             "_steam_release_doctor() {",
-            "    local -a commands shells formats fail_on",
+            "    local -a commands shells formats fail_on assets_profile",
             "    commands=(%s)" % commands,
             "    shells=(%s)" % shells,
             "    formats=(text json github sarif html)",
             "    fail_on=(error warning never)",
+            "    assets_profile=(default release)",
             "    if (( CURRENT == 2 )); then",
             "        compadd -- $commands --help -h --version",
             "        return",
@@ -9146,6 +9855,7 @@ def render_completion(shell):
             "    case \"${words[CURRENT-1]}\" in",
             "        --format) compadd -- $formats; return ;;",
             "        --fail-on) compadd -- $fail_on; return ;;",
+            "        --assets-profile) compadd -- $assets_profile; return ;;",
             "    esac",
             "    if [[ \"${words[2]}\" == \"completion\" ]]; then",
             "        if (( CURRENT == 3 )); then",
@@ -9204,6 +9914,8 @@ def render_completion(shell):
                         line += " -a 'text json github sarif html'"
                     elif option == "--fail-on":
                         line += " -a 'error warning never'"
+                    elif option == "--assets-profile":
+                        line += " -a 'default release'"
                 lines.append(line)
         return "\n".join(lines) + "\n"
     raise ValueError("unknown shell: %r" % (shell,))
@@ -9254,6 +9966,13 @@ def build_parser():
                                          "as the Steam depot")
     check.add_argument("--assets", metavar="DIR",
                        help="folder of Steam store/library artwork")
+    check.add_argument("--assets-profile", choices=ASSETS_PROFILES,
+                       default=None,
+                       help="artwork completeness profile: default "
+                            "checks the Shortcut Icon, App Icon and "
+                            "Event Cover only when present; release "
+                            "also reports them missing as errors "
+                            "(requires --assets)")
     check.add_argument("--ai-disclosure", metavar="FILE",
                        help="draft answers for the Content Survey "
                             "generative-AI section")
@@ -9348,8 +10067,8 @@ def _merge_config(args):
     if getattr(args, "config", None):
         cfg.update(load_config(args.config))
     for key in ("fail_on", "max_file_mb", "max_total_mb", "expect_exe",
-                "ignore", "assets", "ai_disclosure", "scripts",
-                "store_copy", "cloud_config"):
+                "ignore", "assets", "assets_profile", "ai_disclosure",
+                "scripts", "store_copy", "cloud_config"):
         value = getattr(args, key, None)
         if value is not None:
             cfg[key] = value
@@ -9389,6 +10108,10 @@ def cmd_check(args):
         print("error: assets directory does not exist: %s" % cfg["assets"],
               file=sys.stderr)
         return 2
+    if cfg["assets_profile"] == "release" and cfg["assets"] is None:
+        print("error: --assets-profile release requires --assets DIR "
+              "(or the config key 'assets')", file=sys.stderr)
+        return 2
     script_paths = None
     if cfg["scripts"] is not None:
         script_paths, script_error = resolve_script_paths(cfg["scripts"])
@@ -9406,11 +10129,13 @@ def cmd_check(args):
     report = Report(build_dir=args.build_dir)
     build_entries = scan_build(args.build_dir, cfg, report)
     if cfg["assets"] is not None:
-        scan_assets(cfg["assets"], report)
+        scan_assets(cfg["assets"], report,
+                    profile=cfg["assets_profile"])
     check_ai_disclosure(cfg["ai_disclosure"],
                         cfg["require_ai_disclosure"], report)
     check_store_copy(cfg["store_copy"], report,
-                     [entry.rel for entry in build_entries])
+                     [entry.rel for entry in build_entries],
+                     build_entries=build_entries)
     check_cloud_config(cfg["cloud_config"], report)
     if script_paths is not None:
         scan_scripts(script_paths, report, count_files=False,

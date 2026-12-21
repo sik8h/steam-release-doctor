@@ -9,6 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Added an artwork completeness profile (`--assets-profile
+  default|release`, config key `assets_profile`). The default profile
+  is unchanged: the Shortcut Icon, App Icon and Event Cover are checked
+  only when present. The `release` profile additionally reports each
+  of those three Valve-Required assets missing as an SRD025 error, on
+  top of the capsules, library artwork and 5+ screenshots that are
+  always required; Page Background, Bundle Header, Event Header and
+  the Mac icon stay optional. `release` without `--assets` is a usage
+  error, shell completion covers the new option and its values, and
+  the HTML contact sheet drops the "(optional)" label and shows
+  missing cards for the three slots under `release`. A corrupt or
+  wrong-format Shortcut Icon (garbage PNG/ICO, a GIF, JPEG bytes
+  under a `.png` name) does not count as present, so `release`
+  reports it missing (SRD025) on top of the SRD032 warning.
+
 - Added seven approximate store/library mockups to the HTML artwork
   preview: store page top, search/list row, home carousel, sale card,
   library grid, recently played, and library detail with the logo
@@ -46,6 +61,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   DLLs are reported as SRD086 info instead of missing-DLL errors, since
   declaring the package in Steamworks' Redistributables tab also
   resolves them. 134 check codes in total.
+- Added Steam review checklist checks (new check codes SRD087-SRD088):
+  a single huge executable of around 2 GB or more (warning), and
+  external installer/downloader traces such as setup, installer,
+  downloader, bootstrap, patcher, or updater programs and `.msi`,
+  `.pkg`, or `.dmg` packages (warning), in both the build folder and
+  the final depot set. Known common redistributable installers and
+  installers run by an InstallScript are excluded. 136 check codes in
+  total.
+
+- Added platform, architecture, and language declaration cross-checks
+  to `--store-copy` (new check codes SRD089-SRD091): `Platforms`,
+  `Languages`, and `System requirements` sections are checked against
+  the executables in the build. A declared platform with no matching
+  executable is a warning (an undeclared platform's executable is
+  info), 64-bit, Apple Silicon, Intel Mac, or ARM64 claims that no
+  executable satisfies are warnings, and unknown, duplicate, or
+  English-missing language names are warnings while a declared
+  language with no file-name evidence is info. 139 check codes in
+  total.
 
 ## [1.4.0] - 2026-12-19
 

@@ -44,6 +44,7 @@ steam-release-doctor --version
 | 옵션 | 의미 |
 | --- | --- |
 | `--assets DIR` | `DIR`의 스토어/라이브러리 이미지도 검사(아래 규격 참조) |
+| `--assets-profile default\|release` | 이미지 완결성 프로필(기본 `default`); `release`는 Shortcut Icon·App Icon·Event Cover 누락도 오류로 보고(`--assets` 필요) |
 | `--ai-disclosure FILE` | AI 고지 초안 파일이 준비됐는지 검사 |
 | `--require-ai-disclosure` | AI 고지 초안이 없으면 오류로 처리 |
 | `--store-copy FILE` | 스토어 문구 초안 파일 검사(아래 참조) |
@@ -65,7 +66,7 @@ steam-release-doctor --version
 
 `init-config [path]`는 수정해서 `--config`로 다시 넘길 수 있는 설정
 템플릿을 씁니다. 설정 키는 `ignore`, `expect_exe`, `max_file_mb`,
-`max_total_mb`, `require_steam_api`, `fail_on`, `assets`, `ai_disclosure`,
+`max_total_mb`, `require_steam_api`, `fail_on`, `assets`, `assets_profile`, `ai_disclosure`,
 `require_ai_disclosure`, `store_copy`, `cloud_config`, `scripts`, `scan_content`,
 `duplicates`입니다.
 설정 파일 안의 상대 경로는 설정 파일이 있는 폴더 기준으로 해석하고,
@@ -107,6 +108,11 @@ steam-release-doctor --version
   현대 .NET. 동봉되지 않은 재배포 DLL은 누락 오류 대신 여기서 보고합니다.
   Steamworks의 Redistributables 탭에 패키지를 선언해도 해결되기 때문입니다.
   동봉 복사본과 동봉 설치 파일은 함께 적습니다.
+- 약 2GB 이상의 단일 거대 실행 파일(SRD087, 경고)과 setup·installer·
+  downloader·bootstrap·patcher·updater 프로그램, `.msi`·`.pkg`·`.dmg`
+  같은 설치 패키지 등 외부 설치 프로그램·다운로더 흔적(SRD088, 경고).
+  알려진 공통 재배포 설치 파일과 InstallScript가 실행하는 설치 파일은
+  제외합니다.
 - 디버그 심볼과 Unity의 `*_DoNotShip` /
   `*_BackUpThisFolder_ButDontShipItWithYourGame` 폴더.
 - 동봉됐거나 가져오는(import) `MSVCP*D.dll`, `VCRUNTIME*D.dll`,
@@ -167,6 +173,16 @@ Page Background 1438×810, Bundle Header 707×232, App Icon 184×184 JPG,
 Event Cover 800×450, Event Header 1920×622. 있는데 규격이 틀리면
 오류(SRD026)이고, JPG가 아닌 App Icon은 경고(SRD032)입니다.
 
+`--assets-profile release`(설정 키 `assets_profile`)를 쓰면 Valve
+그래픽 자산 개요에서 Required로 표기된 Shortcut Icon(256×256 또는
+512×512 ICO/PNG)·App Icon·Event Cover도 반드시 있어야 하며, 없으면
+항상 필수인 캡슐·라이브러리 이미지·스크린샷 5장 이상에 더해
+오류(SRD025)입니다. 기본 프로필은 위의 있을 때만 검사하는 동작을
+유지하고, Page Background·Bundle Header·Event Header·Mac 아이콘은
+두 프로필 모두 선택입니다. 손상됐거나 형식이 잘못된 Shortcut Icon은
+있는 것으로 치지 않습니다. `--assets` 없이 `release`를 쓰면 사용
+오류입니다.
+
 같은 폴더의 업적 아이콘도 있을 때만 검사합니다(`achievements/` 하위
 폴더, 또는 `_ACHIEVED`·`_UNACHIEVED`로 끝나는 파일명). 아이콘이 없으면
 아무것도 보고하지 않습니다. 짝 불일치는 SRD072, 개수는 SRD073(요약 정보,
@@ -201,6 +217,14 @@ Steam의 콘텐츠 설문(Content Survey)은 게임에 Pre-Generated AI 콘텐�
 너무 짧거나 법적 고지에 언급된 EULA, 제공자 이름 없는 제3자 계정,
 서비스 이름 없는 DRM·안티치트. 빌드에 안티치트·DRM 파일이나
 `EULA*.txt`가 있는데 초안이 `none`이라고 하면 그 모순을 경고합니다.
+
+플랫폼·아키텍처·언어 선언(`Platforms`, `Languages`,
+`System requirements` 섹션; 한국어 라벨도 됩니다)은 빌드의 실행 파일과
+대조합니다(SRD089-SRD091): 선언한 플랫폼에 맞는 실행 파일이 없으면
+경고이고(선언하지 않은 플랫폼의 실행 파일은 정보), 64비트·Apple
+Silicon·Intel Mac·ARM64 주장을 만족하는 실행 파일이 없으면 경고이며,
+알 수 없거나 중복되거나 영어가 빠진 언어 이름은 경고이고 파일명 증거가
+없는 선언 언어는 정보입니다.
 
 ### Steam Cloud (`--cloud-config`)
 
@@ -382,8 +406,8 @@ python3 steam_release_doctor.py check build/windows \
   바뀌지 않습니다.
 - 새 검사와 새 옵션은 마이너 릴리스에서 추가될 수 있습니다.
 - 기존 검사의 심각도가 바뀌는 경우 CHANGELOG에 명시합니다.
-- 검사 코드 범위: 빌드 폴더 SRD001-SRD086, SteamPipe 스크립트
-  SRD100-SRD147(기준선 코드 SRD140 포함), 검사 코드 총 134종.
+- 검사 코드 범위: 빌드 폴더 SRD001-SRD091, SteamPipe 스크립트
+  SRD100-SRD147(기준선 코드 SRD140 포함), 검사 코드 총 139종.
   `[$WIN32]` 같은 플랫폼 조건은 로컬에서 평가할 수 없어, 조건부
   항목은 SRD147 info로 보고하고 무조건 적용되는 것으로 취급하지
   않습니다.

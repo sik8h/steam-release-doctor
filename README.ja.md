@@ -46,6 +46,7 @@ steam-release-doctor --version
 | オプション | 意味 |
 | --- | --- |
 | `--assets DIR` | `DIR` 内のストア／ライブラリ画像も検査（下記のサイズ参照） |
+| `--assets-profile default\|release` | 画像の完全性プロファイル（既定 `default`）。`release` は Shortcut Icon・App Icon・Event Cover の欠落もエラーとして報告（`--assets` 必須） |
 | `--ai-disclosure FILE` | AI 開示ドラフトファイルが準備できているか検査 |
 | `--require-ai-disclosure` | AI 開示ドラフトがない場合をエラーにする |
 | `--store-copy FILE` | ストア文案ドラフトファイルを検査（下記参照） |
@@ -67,7 +68,7 @@ steam-release-doctor --version
 
 `init-config [path]` は、編集して `--config` で渡せる設定テンプレートを
 書き出します。設定キーは `ignore`、`expect_exe`、`max_file_mb`、
-`max_total_mb`、`require_steam_api`、`fail_on`、`assets`、`ai_disclosure`、
+`max_total_mb`、`require_steam_api`、`fail_on`、`assets`、`assets_profile`、`ai_disclosure`、
 `require_ai_disclosure`、`store_copy`, `cloud_config`、`scripts`、`scan_content`、
 `duplicates` です。
 設定ファイル内の相対パスは設定ファイルのあるフォルダーを基準に解決され、
@@ -111,6 +112,12 @@ steam-release-doctor --version
   ではなくここで報告します。Steamworks の Redistributables タブで
   パッケージを宣言しても解決するためです。同梱コピーと同梱インストーラーも
   記載します。
+- 約 2GB 以上の単一の巨大な実行ファイル（SRD087、警告）と、setup、
+  installer、downloader、bootstrap、patcher、updater プログラムや
+  `.msi`、`.pkg`、`.dmg` などのインストールパッケージといった外部
+  インストーラー／ダウンローダーの痕跡（SRD088、警告）。既知の共通
+  再配布インストーラーと InstallScript が実行するインストーラーは除外
+  します。
 - デバッグシンボルと Unity の `*_DoNotShip` /
   `*_BackUpThisFolder_ButDontShipItWithYourGame` フォルダー。
 - 同梱またはインポートされる `MSVCP*D.dll`、`VCRUNTIME*D.dll`、
@@ -179,6 +186,16 @@ PNG、JPG、GIF、WEBP、MP4、WEBM）、推奨の横幅 1170px 未満または
 1920×622。存在するのにサイズが違う場合はエラー（SRD026）、JPG でない
 App Icon は警告（SRD032）です。
 
+`--assets-profile release`（設定キー `assets_profile`）では、Valve
+のグラフィックアセット概要で Required とされる Shortcut
+Icon（256×256 または 512×512 ICO/PNG）・App Icon・Event Cover も
+必須となり、欠落は常時必須のカプセル・ライブラリ画像・スクリーン
+ショット5枚以上に加えてエラー（SRD025）になります。既定プロファ
+イルは上記の「存在する場合のみ検査」を維持し、Page Background・
+Bundle Header・Event Header・Mac アイコンは両プロファイルで任意
+です。破損した、または形式の違う Shortcut Icon は存在するものと
+みなしません。`--assets` なしの `release` は使用エラーです。
+
 同じフォルダーの実績アイコンも、存在する場合のみ検査します
 （`achievements/` サブフォルダー、または `_ACHIEVED` / `_UNACHIEVED` で
 終わるファイル名）。アイコンがなければ何も報告しません。ペアの不一致は
@@ -217,6 +234,15 @@ AI が生成するコンテンツ）が含まれるかを尋ねられます。�
 アカウント、サービス名のない DRM・アンチチート。ビルドにアンチチート・
 DRM ファイルや `EULA*.txt` があるのにドラフトが `none` と言う場合、その
 矛盾を警告します。
+
+プラットフォーム・アーキテクチャ・言語の宣言（`Platforms`、
+`Languages`、`System requirements` セクション。韓国語ラベルも使えます）は
+ビルド内の実行ファイルと照合します（SRD089-SRD091）: 宣言した
+プラットフォームに対応する実行ファイルがなければ警告（宣言していない
+プラットフォームの実行ファイルは情報）、64 ビット・Apple Silicon・
+Intel Mac・ARM64 の主張を満たす実行ファイルがなければ警告、未知・
+重複・英語欠如の言語名は警告で、ファイル名の証拠がない宣言言語は
+情報です。
 
 ### Steam Cloud (`--cloud-config`)
 
@@ -410,9 +436,9 @@ python3 steam_release_doctor.py check build/windows \
 - 新しい検査や新しいオプションはマイナーリリースで追加されることが
   あります。
 - 既存の検査の重大度が変わる場合は、CHANGELOG に明記します。
-- 検査コードの範囲: ビルドフォルダー SRD001-SRD086、SteamPipe
+- 検査コードの範囲: ビルドフォルダー SRD001-SRD091、SteamPipe
   スクリプト SRD100-SRD147（ベースラインコード SRD140 を含む）、
-  検査コードは合計 134 種類。`[$WIN32]` のようなプラットフォーム
+  検査コードは合計 139 種類。`[$WIN32]` のようなプラットフォーム
   条件はローカルでは評価できないため、条件付き項目は SRD147 info
   として報告し、無条件に適用されるものとしては扱いません。
 - JSON 出力キー: トップレベルは `tool`、`version`、`build_dir`、

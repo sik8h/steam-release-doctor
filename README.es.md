@@ -46,6 +46,7 @@ Opciones de `check`:
 | Opción | Significado |
 | --- | --- |
 | `--assets DIR` | Revisa también las imágenes de tienda/biblioteca en `DIR` (tamaños abajo) |
+| `--assets-profile default\|release` | Perfil de integridad de imágenes (predeterminado `default`); `release` también informa como error la ausencia de Shortcut Icon, App Icon o Event Cover (requiere `--assets`) |
 | `--ai-disclosure FILE` | Comprueba que exista un borrador de divulgación de IA |
 | `--require-ai-disclosure` | Trata la falta del borrador de divulgación de IA como error |
 | `--store-copy FILE` | Revisa un borrador de texto de la tienda (ver abajo) |
@@ -68,7 +69,7 @@ Opciones de `check`:
 `init-config [path]` escribe una plantilla de configuración que puedes editar
 y pasar de vuelta con `--config`. Las claves de configuración son `ignore`,
 `expect_exe`, `max_file_mb`, `max_total_mb`, `require_steam_api`, `fail_on`,
-`assets`, `ai_disclosure`, `require_ai_disclosure`, `scripts`,
+`assets`, `assets_profile`, `ai_disclosure`, `require_ai_disclosure`, `scripts`,
 `store_copy`, `cloud_config`, `scan_content` y `duplicates`. Las rutas relativas de un archivo de
 configuración se resuelven respecto a la carpeta de ese archivo, y las
 opciones de la línea de comandos tienen prioridad sobre los valores de
@@ -115,6 +116,12 @@ de archivos.
   de DLL ausente, porque declarar el paquete en la pestaña
   Redistributables de Steamworks también lo resuelve; las copias
   incluidas y los instaladores incluidos se anotan.
+- Un único ejecutable enorme de unos 2 GB o más (SRD087, advertencia)
+  y rastros de instaladores/descargadores externos, como programas
+  setup, installer, downloader, bootstrap, patcher o updater y
+  paquetes `.msi`, `.pkg` o `.dmg` (SRD088, advertencia). Se excluyen
+  los instaladores redistribuibles comunes conocidos y los instaladores
+  ejecutados por un InstallScript.
 - Símbolos de depuración y carpetas de Unity `*_DoNotShip` /
   `*_BackUpThisFolder_ButDontShipItWithYourGame`.
 - DLL CRT de depuración como `MSVCP*D.dll`, `VCRUNTIME*D.dll` y
@@ -191,6 +198,18 @@ presentes, así que su ausencia no es un error: Page Background
 tamaño incorrecto es un error (SRD026); un App Icon que no sea JPG es
 una advertencia (SRD032).
 
+Con `--assets-profile release` (clave de configuración
+`assets_profile`), el Shortcut Icon (256×256 o 512×512 ICO/PNG), el
+App Icon y el Event Cover —todos marcados como Required en el resumen
+de recursos gráficos de Valve— también deben estar presentes: su
+ausencia es un error (SRD025), además de las cápsulas, las imágenes de
+biblioteca y las 5+ capturas siempre obligatorias. El perfil
+predeterminado mantiene la comprobación solo si están presentes, y
+Page Background, Bundle Header, Event Header y el icono de Mac siguen
+siendo opcionales en ambos perfiles. Un Shortcut Icon dañado o con
+formato incorrecto no cuenta como presente. `release` sin `--assets`
+es un error de uso.
+
 Los iconos de logros de la misma carpeta también se revisan solo si están
 presentes (una subcarpeta `achievements/`, o nombres de archivo que
 terminan en `_ACHIEVED` / `_UNACHIEVED`); si no hay iconos, no se informa
@@ -235,6 +254,17 @@ una cuenta de terceros sin nombre de proveedor, y DRM o anti-cheat sin
 nombre de servicio. Si la build contiene archivos anti-cheat/DRM o un
 `EULA*.txt` mientras el borrador dice `none`, esa contradicción es una
 advertencia.
+
+Las declaraciones de plataforma, arquitectura e idioma (secciones
+`Platforms`, `Languages` y `System requirements`; también funcionan las
+etiquetas en coreano) se contrastan con los ejecutables de la build
+(SRD089-SRD091): una plataforma declarada sin ejecutable coincidente es
+una advertencia (el ejecutable de una plataforma no declarada es
+información), las afirmaciones de 64 bits, Apple Silicon, Intel Mac o
+ARM64 que ningún ejecutable cumple son advertencias, y los nombres de
+idioma desconocidos, duplicados o sin inglés son advertencias, mientras
+que un idioma declarado sin evidencia en nombres de archivo es
+información.
 
 ### Steam Cloud (`--cloud-config`)
 
@@ -443,9 +473,9 @@ La versión 1.0.0 declara una interfaz estable para la serie 1.x:
   menores.
 - Si la severidad de una comprobación existente cambia, el cambio se
   indicará explícitamente en el CHANGELOG.
-- Rangos de códigos de comprobación: carpeta de build SRD001-SRD086,
+- Rangos de códigos de comprobación: carpeta de build SRD001-SRD091,
   scripts de SteamPipe SRD100-SRD147 (incluido el código de línea base
-  SRD140), 134 códigos de comprobación en total. Las condiciones de
+  SRD140), 139 códigos de comprobación en total. Las condiciones de
   plataforma como `[$WIN32]` no se pueden evaluar localmente, así que
   las entradas condicionales se informan como SRD147 info y no se
   tratan como incondicionales.

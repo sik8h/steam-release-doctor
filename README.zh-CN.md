@@ -43,6 +43,7 @@ steam-release-doctor --version
 | 选项 | 含义 |
 | --- | --- |
 | `--assets DIR` | 同时检查 `DIR` 中的商店/库图片（尺寸见下） |
+| `--assets-profile default\|release` | 美术资源完整性配置（默认 `default`）；`release` 还会将缺失的 Shortcut Icon、App Icon 或 Event Cover 报告为错误（需要 `--assets`） |
 | `--ai-disclosure FILE` | 检查 AI 披露草稿文件是否已准备 |
 | `--require-ai-disclosure` | 缺少 AI 披露草稿时视为错误 |
 | `--store-copy FILE` | 检查商店文案草稿文件（见下） |
@@ -64,7 +65,7 @@ steam-release-doctor --version
 
 `init-config [path]` 会写出一个配置模板，可编辑后通过 `--config` 传回。
 配置键包括 `ignore`、`expect_exe`、`max_file_mb`、`max_total_mb`、
-`require_steam_api`、`fail_on`、`assets`、`ai_disclosure`、
+`require_steam_api`、`fail_on`、`assets`、`assets_profile`、`ai_disclosure`、
 `require_ai_disclosure`、`store_copy`, `cloud_config`、`scripts`、`scan_content` 和
 `duplicates`。
 配置文件中的相对路径以配置文件所在文件夹为基准解析，命令行选项优先于
@@ -103,6 +104,11 @@ steam-release-doctor --version
   未随包提供的再分发 DLL 在此报告，而不是作为缺失 DLL 错误，因为在
   Steamworks 的 Redistributables 选项卡中声明该包也能解决。随包副本和
   随包安装程序会一并注明。
+- 约 2GB 或更大的单个巨大可执行文件（SRD087，警告），以及 setup、
+  installer、downloader、bootstrap、patcher、updater 程序和 `.msi`、
+  `.pkg`、`.dmg` 等安装包之类的外部安装程序/下载器痕迹（SRD088，
+  警告）。已知的通用再分发安装程序和由 InstallScript 运行的安装程序
+  会被排除。
 - 调试符号，以及 Unity 的 `*_DoNotShip` /
   `*_BackUpThisFolder_ButDontShipItWithYourGame` 文件夹。
 - 随包提供或被导入的调试 CRT DLL，例如 `MSVCP*D.dll`、
@@ -162,6 +168,15 @@ Page Background 1438×810、Bundle Header 707×232、App Icon 184×184 JPG、
 Event Cover 800×450、Event Header 1920×622。存在但尺寸不正确为错误
 （SRD026）；非 JPG 的 App Icon 为警告（SRD032）。
 
+使用 `--assets-profile release`（配置键 `assets_profile`）时，Valve
+图形资产概览中标为 Required 的 Shortcut Icon（256×256 或 512×512
+ICO/PNG）、App Icon 和 Event Cover 也必须存在：缺失即为错误
+（SRD025），此外始终必需的胶囊图、库图片和至少 5 张截图不变。
+默认配置保持上述仅在存在时检查的行为，Page Background、Bundle
+Header、Event Header 和 Mac 图标在两种配置中均为可选。损坏或格式
+错误的 Shortcut Icon 不算存在。没有
+`--assets` 时使用 `release` 是用法错误。
+
 同一文件夹中的成就图标也仅在存在时检查（`achievements/` 子文件夹，或以
 `_ACHIEVED` / `_UNACHIEVED` 结尾的文件名）；没有图标时不报告任何内容。
 配对不一致为 SRD072，数量为 SRD073（摘要信息，超过 100 个为警告，
@@ -194,6 +209,13 @@ AI 内容（游戏运行时由 AI 生成的内容）。本工具只检查你是�
 提及的 EULA、没有提供者名称的第三方账号、没有服务名称的 DRM 或
 反作弊。如果构建中含有反作弊/DRM 文件或 `EULA*.txt`，而草稿却写
 `none`，该矛盾会发出警告。
+
+平台、架构和语言声明（`Platforms`、`Languages` 和
+`System requirements` 章节；也支持韩语标签）会与构建中的可执行文件
+交叉核对（SRD089-SRD091）：声明的平台没有匹配的可执行文件是警告
+（未声明平台的可执行文件为信息），没有可执行文件满足 64 位、Apple
+Silicon、Intel Mac 或 ARM64 声称是警告，未知、重复或缺少英文的语言
+名称是警告，而没有文件名证据的声明语言为信息。
 
 ### Steam Cloud (`--cloud-config`)
 
@@ -360,8 +382,8 @@ python3 steam_release_doctor.py check build/windows \
   更改。
 - 新的检查和新的选项可以在次版本中添加。
 - 如果现有检查的严重程度发生变化，将在 CHANGELOG 中明确说明。
-- 检查代码范围：构建文件夹 SRD001-SRD086，SteamPipe 脚本
-  SRD100-SRD147（包括基线代码 SRD140），检查代码共 134 种。
+- 检查代码范围：构建文件夹 SRD001-SRD091，SteamPipe 脚本
+  SRD100-SRD147（包括基线代码 SRD140），检查代码共 139 种。
   `[$WIN32]` 之类的平台条件无法在本地求值，因此条件项会以
   SRD147 info 报告，不会被当作无条件适用。
 - JSON 输出键：顶层为 `tool`、`version`、`build_dir`、`summary`、

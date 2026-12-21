@@ -44,6 +44,7 @@ steam-release-doctor --version
 | Option | Meaning |
 | --- | --- |
 | `--assets DIR` | Also check store/library artwork in `DIR` (see sizes below) |
+| `--assets-profile default\|release` | Artwork completeness profile (default `default`); `release` also reports a missing Shortcut Icon, App Icon or Event Cover as an error (requires `--assets`) |
 | `--ai-disclosure FILE` | Check that an AI disclosure draft file is prepared |
 | `--require-ai-disclosure` | Treat a missing AI disclosure draft as an error |
 | `--store-copy FILE` | Check a store-page copy draft file (see below) |
@@ -65,7 +66,7 @@ steam-release-doctor --version
 
 `init-config [path]` writes a config template you can edit and pass back with
 `--config`. Config keys are `ignore`, `expect_exe`, `max_file_mb`,
-`max_total_mb`, `require_steam_api`, `fail_on`, `assets`, `ai_disclosure`,
+`max_total_mb`, `require_steam_api`, `fail_on`, `assets`, `assets_profile`, `ai_disclosure`,
 `require_ai_disclosure`, `store_copy`, `cloud_config`, `scripts`, `scan_content`, and
 `duplicates`.
 Relative paths in a config file are resolved relative to the config file's
@@ -109,6 +110,12 @@ scripts complete commands, options (including `-h`), `--format` and
   reported here instead of as missing-DLL errors, since declaring the
   package in Steamworks' Redistributables tab also resolves them;
   shipped copies and bundled installers are noted.
+- A single huge executable of around 2 GB or more (SRD087, warning),
+  and external installer/downloader traces such as setup, installer,
+  downloader, bootstrap, patcher, or updater programs and `.msi`,
+  `.pkg`, or `.dmg` packages (SRD088, warning). Known common
+  redistributable installers and installers run by an InstallScript
+  are excluded.
 - Debug symbols and Unity `*_DoNotShip` / `*_BackUpThisFolder_ButDontShipItWithYourGame`
   folders.
 - Debug CRT DLLs such as `MSVCP*D.dll`, `VCRUNTIME*D.dll`, and
@@ -178,6 +185,16 @@ missing file is not an error: Page Background 1438×810, Bundle Header
 1920×622. A present file with the wrong dimensions is an error
 (SRD026); a non-JPG App Icon is a warning (SRD032).
 
+With `--assets-profile release` (config key `assets_profile`), the
+Shortcut Icon (256×256 or 512×512 ICO/PNG), App Icon and Event Cover
+— all marked Required in Valve's graphical-assets overview — must also
+be present: a missing one is an error (SRD025), on top of the capsules,
+library artwork and 5+ screenshots that are always required. The
+default profile keeps the present-only behaviour above, and Page
+Background, Bundle Header, Event Header and the Mac icon stay optional
+in both profiles. A corrupt or wrong-format Shortcut Icon does not
+count as present. `release` without `--assets` is a usage error.
+
 Achievement icons in the same folder are also checked only when present
 (an `achievements/` subfolder, or file names ending in `_ACHIEVED` /
 `_UNACHIEVED`); with no such icons, nothing is reported. Pair mismatches
@@ -218,6 +235,15 @@ legal lines, a third-party account with no provider name, and DRM or
 anti-cheat with no service name. If the build contains anti-cheat/DRM
 files or an `EULA*.txt` while the draft says `none`, that contradiction
 is a warning.
+
+Platform, architecture, and language declarations (`Platforms`,
+`Languages`, and `System requirements` sections; Korean labels also
+work) are cross-checked against the executables in the build
+(SRD089-SRD091): a declared platform with no matching executable is a
+warning (an undeclared platform's executable is info), 64-bit, Apple
+Silicon, Intel Mac, or ARM64 claims that no executable satisfies are
+warnings, and unknown, duplicate, or English-missing language names are
+warnings while a declared language with no file-name evidence is info.
 
 ### Steam Cloud (`--cloud-config`)
 
@@ -406,8 +432,8 @@ Version 1.0.0 declares a stable interface for the 1.x series:
 - New checks and new options may be added in minor releases.
 - If the severity of an existing check ever changes, the change will be
   called out explicitly in the CHANGELOG.
-- Check code ranges: build folder SRD001-SRD086, SteamPipe scripts
-  SRD100-SRD147 (including the baseline code SRD140), 134 check codes
+- Check code ranges: build folder SRD001-SRD091, SteamPipe scripts
+  SRD100-SRD147 (including the baseline code SRD140), 139 check codes
   in total. Platform conditionals such as `[$WIN32]` cannot be
   evaluated locally, so conditional entries are reported as
   SRD147 info and are not treated as unconditional.

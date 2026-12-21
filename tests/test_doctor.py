@@ -1201,6 +1201,67 @@ class TestBuildChecks(DoctorTestCase):
         self.assertEqual(code, 1)
         self.assert_code(payload, "SRD063")
 
+    def test_single_huge_executable_warns(self):
+        exe = self.build / "game.exe"
+        with open(exe, "r+b") as fh:
+            fh.truncate(srd.SINGLE_EXECUTABLE_WARN_BYTES)
+        code, payload = self.check_json()
+        self.assertEqual(code, 0, payload)  # warning only
+        findings = [f for f in payload["findings"]
+                    if f["code"] == "SRD087"]
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]["severity"], "warning")
+        self.assertEqual(findings[0]["path"], "game.exe")
+        # Just under the review threshold: no SRD087.
+        with open(exe, "r+b") as fh:
+            fh.truncate(srd.SINGLE_EXECUTABLE_WARN_BYTES - 1)
+        _code, payload = self.check_json()
+        self.assert_no_code(payload, "SRD087")
+
+    def test_huge_data_file_and_dll_are_not_single_executable(self):
+        for rel, data in (("assets.pak", b"x"),
+                          ("engine.dll", make_pe())):
+            path = self.write(rel, data)
+            with open(path, "r+b") as fh:
+                fh.truncate(srd.SINGLE_EXECUTABLE_WARN_BYTES)
+        _code, payload = self.check_json()
+        self.assert_no_code(payload, "SRD087")
+
+    def test_huge_elf_executable_warns(self):
+        (self.build / "game.exe").unlink()
+        exe = self.write("game", make_elf())
+        exe.chmod(0o755)
+        with open(exe, "r+b") as fh:
+            fh.truncate(srd.SINGLE_EXECUTABLE_WARN_BYTES)
+        code, payload = self.check_json()
+        self.assertEqual(code, 0, payload)  # warning only
+        self.assertEqual(self.codes(payload).count("SRD087"), 1)
+
+    def test_external_installer_traces_warn(self):
+        for rel in ("setup.exe", "GameDownloader.exe",
+                    "Game_Installer.msi", "unins000.exe",
+                    "bootstrap.bat"):
+            self.write(rel, make_pe() if rel.endswith(".exe")
+                       else b"x")
+        code, payload = self.check_json()
+        self.assertEqual(code, 0, payload)  # warnings only
+        flagged = {f["path"] for f in payload["findings"]
+                   if f["code"] == "SRD088"}
+        self.assertEqual(flagged, {
+            "setup.exe", "GameDownloader.exe",
+            "Game_Installer.msi", "unins000.exe", "bootstrap.bat"})
+        self.assertTrue(all(
+            f["severity"] == "warning" for f in payload["findings"]
+            if f["code"] == "SRD088"))
+
+    def test_known_redistributable_installers_are_quiet(self):
+        for rel in ("redist/vc_redist.x64.exe", "redist/DXSETUP.exe",
+                    "redist/dotnet-runtime-8.0.0-win-x64.exe",
+                    "launcher.exe", "setupapi.dll"):
+            self.write(rel, make_pe())
+        _code, payload = self.check_json()
+        self.assert_no_code(payload, "SRD088")
+
     def test_debug_symbols_and_donotship(self):
         self.write("game.pdb", b"symbols")
         self.write("Game_BurstDebugInformation_DoNotShip/x.txt", "x")
@@ -1868,6 +1929,182 @@ class TestAssets(DoctorTestCase):
         code, payload = self.check_assets()
         self.assertEqual(payload["summary"]["errors"], 0, payload)
         self.assertEqual(code, 0)
+
+    def write_release_set(self):
+        self.write_full_set()
+        self.write_asset("shortcut_icon.png", make_png(256, 256))
+        self.write_asset("app_icon.jpg", make_jpeg(184, 184))
+        self.write_asset("event_cover.png", make_png(800, 450))
+
+    def test_assets_profile_release_missing_required(self):
+        self.write_full_set()
+        # Default profile: the three slots stay present-only.
+        code, payload = self.check_assets()
+        self.assertEqual(code, 0, payload)
+        code, payload = self.check_assets(
+            "--assets-profile", "default")
+        self.assertEqual(code, 0, payload)
+        # Release profile: each missing slot is an SRD025 error.
+        code, payload = self.check_assets(
+            "--assets-profile", "release")
+        self.assertEqual(code, 1)
+        missing = [f for f in payload["findings"]
+                   if f["code"] == "SRD025"]
+        self.assertEqual(len(missing), 3, payload)
+        messages = " ".join(f["message"] for f in missing)
+        for slot in ("shortcut icon", "app icon", "event cover"):
+            self.assertIn(slot, messages)
+        self.assertTrue(all(f["severity"] == "error"
+                            for f in missing))
+
+    def test_assets_profile_release_complete_set_passes(self):
+        self.write_release_set()
+        code, payload = self.check_assets(
+            "--assets-profile", "release")
+        self.assertEqual(payload["summary"]["errors"], 0, payload)
+        self.assertEqual(code, 0)
+        # Page background / bundle header / event header / Mac
+        # icon stay optional even in the release profile.
+        self.assert_no_code(payload, "SRD025")
+
+    def test_assets_profile_release_empty_folder(self):
+        code, payload = self.check_assets(
+            "--assets-profile", "release")
+        self.assertEqual(code, 1)
+        # 7 capsules/hero + logo + shortcut/app/event cover.
+        self.assertEqual(self.codes(payload).count("SRD025"), 11)
+        self.assert_code(payload, "SRD028")
+
+    def test_assets_profile_release_corrupt_app_icon_missing(self):
+        self.write_release_set()
+        self.write_asset("app_icon.jpg", b"not an image at all")
+        code, payload = self.check_assets(
+            "--assets-profile", "release")
+        self.assertEqual(code, 1)
+        self.assert_code(payload, "SRD032")
+        missing = [f for f in payload["findings"]
+                   if f["code"] == "SRD025"]
+        self.assertEqual(len(missing), 1, payload)
+        self.assertIn("app icon", missing[0]["message"])
+
+    def test_assets_profile_release_bad_shortcut_icon_missing(self):
+        # A corrupt or wrong-format shortcut icon must not satisfy
+        # the release profile's required slot with only a warning:
+        # it is missing required artwork (SRD025) as well.
+        self.write_release_set()
+        cases = [
+            ("shortcut_icon.png", b"not an image at all"),
+            ("shortcut_icon.png", make_png(256, 256)[:33]),
+            ("shortcut_icon.ico", b"not an icon at all"),
+            ("shortcut_icon.gif", make_gif(256, 256)),
+            ("shortcut_icon.jpg", make_jpeg(256, 256)),
+            # JPEG bytes under a .png name.
+            ("shortcut_icon.png", make_jpeg(256, 256)),
+            # ICO whose only entry disagrees with its record, so
+            # no readable entry remains.
+            ("shortcut_icon.ico", make_ico([
+                (256, 256, make_png(128, 128))])),
+        ]
+        for name, data in cases:
+            with self.subTest(name=name, data=data[:8]):
+                for old in self.assets.glob("shortcut_icon.*"):
+                    old.unlink()
+                self.write_asset(name, data)
+                code, payload = self.check_assets(
+                    "--assets-profile", "release")
+                self.assertEqual(code, 1, payload)
+                self.assert_code(payload, "SRD032")
+                missing = [f for f in payload["findings"]
+                           if f["code"] == "SRD025"]
+                self.assertEqual(len(missing), 1, payload)
+                self.assertIn("shortcut icon",
+                              missing[0]["message"])
+        # The default profile stays present-only: the same corrupt
+        # icon is a warning there, never a missing-artwork error.
+        for old in self.assets.glob("shortcut_icon.*"):
+            old.unlink()
+        self.write_asset("shortcut_icon.png", b"not an image")
+        code, payload = self.check_assets()
+        self.assertEqual(code, 0, payload)
+        self.assert_code(payload, "SRD032")
+        self.assert_no_code(payload, "SRD025")
+        # A readable icon of the wrong size is present but wrong
+        # (SRD026), not missing, as with the other slots.
+        self.write_asset("shortcut_icon.png", make_png(128, 128))
+        code, payload = self.check_assets(
+            "--assets-profile", "release")
+        self.assertEqual(code, 1, payload)
+        self.assert_code(payload, "SRD026")
+        self.assert_no_code(payload, "SRD025")
+        # A valid ICO satisfies the slot, and a corrupt extra file
+        # alongside it does not make the slot missing again.
+        (self.assets / "shortcut_icon.png").unlink()
+        self.write_asset("game.ico", make_ico([
+            (256, 256, make_png(256, 256))]))
+        self.write_asset("shortcut_icon.png", b"not an image")
+        code, payload = self.check_assets(
+            "--assets-profile", "release")
+        self.assertEqual(payload["summary"]["errors"], 0, payload)
+        self.assertEqual(code, 0, payload)
+        self.assert_code(payload, "SRD032")
+        self.assert_no_code(payload, "SRD025")
+
+    def test_assets_profile_from_config_and_cli_override(self):
+        self.write_full_set()
+        config = self.write("doctor.json", json.dumps({
+            "assets": str(self.assets),
+            "assets_profile": "release",
+        }), base=self.root)
+        code, payload = self.check_json("--config", str(config))
+        self.assertEqual(code, 1)
+        self.assertEqual(self.codes(payload).count("SRD025"), 3)
+        # CLI wins over the config file.
+        code, payload = self.check_json(
+            "--config", str(config),
+            "--assets-profile", "default")
+        self.assertEqual(code, 0, payload)
+
+    def test_assets_profile_invalid_config_value(self):
+        config = self.write("doctor.json", json.dumps({
+            "assets_profile": "strict",
+        }), base=self.root)
+        code, _, err = self.check("--config", str(config))
+        self.assertEqual(code, 2)
+        self.assertIn("assets_profile", err)
+
+    def test_assets_profile_release_requires_assets(self):
+        code, _, err = self.check("--assets-profile", "release")
+        self.assertEqual(code, 2)
+        self.assertIn("--assets", err)
+        # The default profile without --assets is fine.
+        code, payload = self.check_json(
+            "--assets-profile", "default")
+        self.assertEqual(code, 0, payload)
+
+    def test_assets_profile_release_html_labels(self):
+        self.write_full_set()
+        code, out, _ = self.check(
+            "--format", "html", "--assets", str(self.assets),
+            "--assets-profile", "release")
+        self.assertEqual(code, 1)
+        for label in ("Shortcut icon", "App icon", "Event cover"):
+            self.assertIn("<h3>%s</h3>" % label, out)
+            self.assertNotIn("%s (optional)" % label, out)
+        self.assertIn("Required: 184x184, JPG", out)
+        # Still-optional slots keep their label and no card.
+        self.assertNotIn("<h3>Page background", out)
+        code, out, _ = self.check(
+            "--format", "html", "--assets", str(self.assets))
+        self.assertEqual(code, 0)
+        self.assertNotIn("<h3>Shortcut icon", out)
+
+    def test_assets_profile_completion(self):
+        for shell in ("bash", "zsh", "fish"):
+            code, out, _ = self.run_cli("completion", shell)
+            self.assertEqual(code, 0)
+            self.assertTrue("--assets-profile" in out
+                            or "-l assets-profile" in out, out)
+            self.assertIn("default release", out)
 
     def test_optional_asset_wrong_size_and_app_icon_format(self):
         self.write_full_set()
@@ -2814,6 +3051,43 @@ class TestAiDisclosure(DoctorTestCase):
         self.assertEqual(code, 0)
         self.assert_no_code(payload, "SRD036")
 
+    def test_efficiency_tools_only_is_none(self):
+        for text in ("AI was used only as a coding assistant during "
+                     "development; no AI content ships with the game.",
+                     "코딩 보조 도구만 사용했고 게임 콘텐츠는 직접 "
+                     "만들었습니다."):
+            with self.subTest(text=text):
+                code, payload = self.check_json(
+                    "--ai-disclosure", self.disclosure(text))
+                self.assertEqual(code, 0)
+                self.assert_no_code(payload, "SRD036")
+
+    def test_affirmed_needs_content_kind(self):
+        code, payload = self.check_json(
+            "--ai-disclosure", self.disclosure(
+                "Pre-generated material was produced with a tool "
+                "and checked by the team before shipping."))
+        self.assert_code(payload, "SRD036")
+
+    def test_live_external_cost_and_adult_warnings(self):
+        code, payload = self.check_json(
+            "--ai-disclosure", self.disclosure(
+                "Live-generated dialogue comes from an external API "
+                "service; a filter blocks illegal output."))
+        self.assert_code(payload, "SRD036")
+        code, payload = self.check_json(
+            "--ai-disclosure", self.disclosure(
+                "Live-generated dialogue comes from an external API "
+                "service charged through Steam payment; a filter "
+                "blocks illegal output."))
+        self.assert_no_code(payload, "SRD036")
+        code, payload = self.check_json(
+            "--ai-disclosure", self.disclosure(
+                "Live-generated adult-only sexual content is "
+                "produced at runtime; a filter blocks illegal "
+                "output."))
+        self.assert_code(payload, "SRD036")
+
     def test_korean_and_variant_declarations(self):
         for text in ("사전 생성 AI 아트를 사용했고 사람이 검수했습니다.",
                      "생성형 AI를 사용하지 않았습니다.",
@@ -3050,6 +3324,125 @@ class TestStoreCopy(DoctorTestCase):
             "--store-copy", self.copy(self.GOOD))
         self.assert_code(payload, "SRD085")
         self.assert_code(payload, "SRD083")
+
+    def test_declared_platform_without_executable_warns(self):
+        text = self.GOOD + "Platforms: Windows, macOS, Linux\n"
+        code, payload = self.check_json(
+            "--store-copy", self.copy(text))
+        hits = [f for f in payload["findings"]
+                if f["code"] == "SRD089"]
+        self.assertEqual(len(hits), 2)
+        self.assertTrue(all(h["severity"] == "warning"
+                            for h in hits))
+        self.assertTrue(any("macOS" in h["message"]
+                            for h in hits))
+        self.assertTrue(any("Linux" in h["message"]
+                            for h in hits))
+
+    def test_undeclared_platform_executable_is_info(self):
+        self.write("game_linux", make_elf())
+        text = self.GOOD + "Platforms: Windows\n"
+        code, payload = self.check_json(
+            "--store-copy", self.copy(text))
+        hits = [f for f in payload["findings"]
+                if f["code"] == "SRD089"]
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["severity"], "info")
+        self.assertIn("Linux", hits[0]["message"])
+
+    def test_all_declared_platforms_present_passes(self):
+        self.write("game_linux", make_elf())
+        self.write("Game.app/Contents/MacOS/Game",
+                   make_fat_macho([0x01000007, 0x0100000C]))
+        text = (self.GOOD + "Platforms: Windows, macOS, Linux\n"
+                "System requirements: 64-bit processor, "
+                "Apple Silicon or Intel Mac\n"
+                "Languages: English, Korean\n")
+        self.write("localization/ko.json", "{}")
+        code, payload = self.check_json(
+            "--store-copy", self.copy(text))
+        for expected in ("SRD089", "SRD090", "SRD091"):
+            self.assert_no_code(payload, expected)
+
+    def test_platforms_section_unrecognised_warns(self):
+        text = self.GOOD + "Platforms: PlayStation, Xbox\n"
+        code, payload = self.check_json(
+            "--store-copy", self.copy(text))
+        hits = [f for f in payload["findings"]
+                if f["code"] == "SRD089"]
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["severity"], "warning")
+
+    def test_sysreq_64bit_but_32bit_executable_warns(self):
+        (self.build / "game.exe").write_bytes(
+            make_pe(machine=0x014C, imports=["KERNEL32.dll"]))
+        text = (self.GOOD + "Platforms: Windows\n"
+                "System requirements: Windows 10 64-bit\n")
+        code, payload = self.check_json(
+            "--store-copy", self.copy(text))
+        hits = [f for f in payload["findings"]
+                if f["code"] == "SRD090"]
+        self.assertEqual(len(hits), 1)
+        self.assertIn("Windows", hits[0]["message"])
+
+    def test_sysreq_apple_silicon_without_arm64_warns(self):
+        self.write("Game.app/Contents/MacOS/Game", make_macho())
+        text = (self.GOOD + "Platforms: Windows, macOS\n"
+                "System requirements: Apple Silicon\n")
+        code, payload = self.check_json(
+            "--store-copy", self.copy(text))
+        hits = [f for f in payload["findings"]
+                if f["code"] == "SRD090"]
+        self.assertEqual(len(hits), 1)
+        self.assertIn("arm64", hits[0]["message"])
+
+    def test_sysreq_arm64_without_arm64_executable_warns(self):
+        text = (self.GOOD
+                + "System requirements: ARM64 processor\n")
+        code, payload = self.check_json(
+            "--store-copy", self.copy(text))
+        self.assert_code(payload, "SRD090")
+
+    def test_languages_unknown_duplicate_no_english(self):
+        text = (self.GOOD
+                + "Languages: Korean, Korean, Klingon\n")
+        self.write("localization/korean.json", "{}")
+        code, payload = self.check_json(
+            "--store-copy", self.copy(text))
+        hits = [f for f in payload["findings"]
+                if f["code"] == "SRD091"]
+        self.assertEqual(len(hits), 3)
+        self.assertTrue(all(h["severity"] == "warning"
+                            for h in hits))
+
+    def test_declared_language_without_files_is_info(self):
+        text = (self.GOOD
+                + "Languages: English (interface), "
+                  "Japanese (full audio), "
+                  "Simplified Chinese (subtitles)\n")
+        self.write("localization/ja.json", "{}")
+        code, payload = self.check_json(
+            "--store-copy", self.copy(text))
+        hits = [f for f in payload["findings"]
+                if f["code"] == "SRD091"]
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["severity"], "info")
+        self.assertIn("Simplified Chinese", hits[0]["message"])
+
+    def test_korean_platform_language_labels(self):
+        text = (self.GOOD + "플랫폼: 윈도우, 리눅스\n"
+                "언어: 영어, 한국어\n"
+                "시스템 요구사항: 64비트 프로세서\n")
+        self.write("localization/ko.json", "{}")
+        code, payload = self.check_json(
+            "--store-copy", self.copy(text))
+        # Linux is declared but no ELF ships; the rest matches.
+        hits = [f for f in payload["findings"]
+                if f["code"] == "SRD089"]
+        self.assertEqual(len(hits), 1)
+        self.assertIn("Linux", hits[0]["message"])
+        self.assert_no_code(payload, "SRD090")
+        self.assert_no_code(payload, "SRD091")
 
     def test_config_store_copy_and_cli_wins(self):
         good = self.copy(self.GOOD)
@@ -4273,6 +4666,8 @@ class TestInstallScriptAndProperties(ScriptTestCase):
         code, payload, _ = self.run_scripts()
         self.assertEqual(code, 0, payload)
         self.assertEqual(payload["summary"]["warnings"], 0)
+        # The silent InstallScript installer is not an SRD088 trace.
+        self.assert_no_code(payload, "SRD088")
 
     def test_install_process_must_ship_in_depot(self):
         self.write_content(
@@ -4647,6 +5042,26 @@ class TestDepotFinalSetChecks(ScriptTestCase):
         self.assertEqual(code, 0, payload)
         self.assert_no_code(payload, "SRD061")
         self.assert_no_code(payload, "SRD063")
+
+    def test_huge_executable_and_installer_trace_in_final_set(self):
+        exe = self.content / "game.exe"
+        with open(exe, "r+b") as fh:
+            fh.truncate(srd.SINGLE_EXECUTABLE_WARN_BYTES)
+        self.write_content("setup.exe", make_pe())
+        self.write_content("redist/vc_redist.x64.exe", make_pe())
+        self.clean_pair()
+        code, payload, _ = self.run_scripts()
+        self.assertEqual(code, 0, payload)  # warnings only
+        self.assertEqual(self.codes(payload).count("SRD087"), 1)
+        flagged = {f["path"] for f in payload["findings"]
+                   if f["code"] == "SRD088"}
+        self.assertEqual(flagged, {"setup.exe"})
+        # Excluding both clears the findings.
+        self.depot_script(exclusions=["game.exe", "setup.exe"])
+        code, payload, _ = self.run_scripts()
+        self.assertEqual(code, 0, payload)
+        self.assert_no_code(payload, "SRD087")
+        self.assert_no_code(payload, "SRD088")
 
     def test_residue_and_debug_symbols_in_final_set(self):
         for rel in ("output.log", "crash.dmp", ".DS_Store",
@@ -5670,22 +6085,22 @@ class TestContractStability(DoctorTestCase):
     """1.x contract: version, rule codes, completion, JSON, exit codes."""
 
     def test_version_is_1_1_0_everywhere(self):
-        self.assertEqual(srd.__version__, "1.6.0")
+        self.assertEqual(srd.__version__, "1.7.0")
         pyproject = (Path(__file__).resolve().parent.parent
                      / "pyproject.toml").read_text(encoding="utf-8")
-        self.assertIn('version = "1.6.0"', pyproject)
+        self.assertIn('version = "1.7.0"', pyproject)
         with self.assertRaises(SystemExit) as ctx:
             with redirect_stdout(io.StringIO()) as out:
                 srd.main(["--version"])
         self.assertEqual(ctx.exception.code, 0)
         self.assertEqual(out.getvalue().strip(),
-                         "steam-release-doctor 1.6.0")
+                         "steam-release-doctor 1.7.0")
 
     def test_rule_codes_complete_and_described(self):
-        expected = ({"SRD%03d" % n for n in range(1, 87)}
+        expected = ({"SRD%03d" % n for n in range(1, 92)}
                     | {"SRD%03d" % n for n in range(100, 148)})
         self.assertEqual(set(srd.RULE_DESCRIPTIONS), expected)
-        self.assertEqual(len(srd.RULE_DESCRIPTIONS), 134)
+        self.assertEqual(len(srd.RULE_DESCRIPTIONS), 139)
         for code, text in srd.RULE_DESCRIPTIONS.items():
             self.assertTrue(text.strip(), code)
         source = (Path(__file__).resolve().parent.parent
