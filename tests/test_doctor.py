@@ -5544,6 +5544,7 @@ class TestHtmlAndOutput(DoctorTestCase):
         self.assertIn(".table-wrap { overflow-x: auto; }", out)
         self.assertIn("min-width: 60rem", out)
 
+    @unittest.skipIf(os.name == "nt", "Windows cannot create these names")
     def test_html_escapes_malicious_filename(self):
         self.write("<script>alert(1).pdb", b"x")
         code, out, _ = self.check("--format", "html")
@@ -5702,6 +5703,7 @@ class TestHtmlAndOutput(DoctorTestCase):
         self.assertNotIn("Artwork preview", out)
         self.assertNotIn("data:image/", out)
 
+    @unittest.skipIf(os.name == "nt", "Windows cannot create these names")
     def test_html_asset_preview_omissions_and_escaping(self):
         assets = self._assets_dir()
         # Wrong size but embeddable, hostile filename.
