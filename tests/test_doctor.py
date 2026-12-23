@@ -5975,6 +5975,7 @@ class TestHtmlAndOutput(DoctorTestCase):
         self.assertEqual(leftovers, [])
 
 
+@unittest.skipIf(os.name == "nt", "Windows cannot create these names")
 class TestInvalidUtf8Filename(DoctorTestCase):
     """Invalid UTF-8 filename bytes must not break any output."""
 
