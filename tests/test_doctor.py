@@ -10,6 +10,7 @@ import stat
 import struct
 import sys
 import tempfile
+import time
 import unittest
 import zlib
 from contextlib import redirect_stderr, redirect_stdout
@@ -1659,6 +1660,7 @@ class TestBuildChecks(DoctorTestCase):
         self.assertEqual(code, 1)
         self.assert_code(payload, "SRD020")
 
+    @unittest.skipIf(os.name == "nt", "Windows cannot create these names")
     def test_reserved_name_and_trailing_dot(self):
         self.write("CON.txt", "x")
         self.write("notes.", "x")
@@ -5963,8 +5965,9 @@ class TestHtmlAndOutput(DoctorTestCase):
         os.chmod(target, 0o640)
         code, _out, _err = self.check("--output", str(target))
         self.assertEqual(code, 0)
-        self.assertEqual(
-            stat.S_IMODE(target.stat().st_mode), 0o640)
+        if os.name != "nt":  # Windows only has a read-only bit
+            self.assertEqual(
+                stat.S_IMODE(target.stat().st_mode), 0o640)
         leftovers = [p.name for p in self.root.iterdir()
                      if p.name.endswith(".tmp")]
         self.assertEqual(leftovers, [])
@@ -6183,6 +6186,79 @@ class TestContractStability(DoctorTestCase):
             "config file to write (default steam-release-doctor.json; "
             "an existing file is not overwritten)",
             outputs["init-config"])
+
+
+class TestLinearTimeScanning(unittest.TestCase):
+    """Input that made a regex rescan the rest of the text from every
+    position; each case used to take minutes or more."""
+
+    SIZE = 300000
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def run_json(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        start = time.monotonic()
+        with redirect_stdout(out), redirect_stderr(err):
+            srd.main(["check", str(self.root / "build"),
+                      "--format", "json", *argv])
+        self.assertLess(time.monotonic() - start, 30, argv)
+        return [f["code"] for f in json.loads(out.getvalue())["findings"]]
+
+    def build(self, files):
+        build = self.root / "build"
+        build.mkdir(exist_ok=True)
+        (build / "game.exe").write_bytes(make_pe())
+        for name, text in files.items():
+            (build / name).write_text(text, encoding="utf-8")
+
+    def test_secret_scan(self):
+        self.build({
+            "jwt.txt": "-eyJ" * (self.SIZE // 4),
+            "url.txt": "a-" * (self.SIZE // 2) + "://",
+            "assign.txt": "token" * (self.SIZE // 5) + " " * 1000,
+        })
+        self.assertNotIn("SRD013", self.run_json())
+
+    def test_secrets_are_still_found(self):
+        segment = "Ab1_" * 40
+        for text in (
+                "session-eyJ%s.%s.%s" % (segment * 20, segment, segment),
+                "see my-app-https://bob:hunter2hunter2@db.internal/x",
+                "x" * 5000 + " git+ssh://bob:hunter2hunter2@db.internal"):
+            with self.subTest(text=text[:20]):
+                self.build({"config.txt": text})
+                self.assertIn("SRD013", self.run_json())
+
+    def test_store_copy_and_disclosure_drafts(self):
+        self.build({})
+        for text in ("1" * self.SIZE, "1," * (self.SIZE // 2),
+                     "a-" * (self.SIZE // 2), "a" * self.SIZE,
+                     "<!--" * (self.SIZE // 4),
+                     "<insert" * (self.SIZE // 7),
+                     "# a" + " " * self.SIZE + "b",
+                     "Languages: " + "(" * self.SIZE,
+                     "System requirements: " + "mac" * (self.SIZE // 3)):
+            with self.subTest(text=text[:24]):
+                draft = self.root / "draft.txt"
+                draft.write_text(text, encoding="utf-8")
+                self.run_json("--store-copy", str(draft))
+                self.run_json("--ai-disclosure", str(draft))
+
+    def test_heading_labels_with_colons_and_spaces(self):
+        sections = srd._parse_store_copy(
+            "##   Tags  :  \nrpg\n# not a label:\n#:\n### Languages\nen\n")
+        self.assertEqual(sections["tags"], "rpg\n# not a label:\n#:")
+        self.assertEqual(sections["languages"], "en")
+
+    def test_html_comments_dropped(self):
+        self.assertEqual(
+            srd._drop_html_comments("a<!-- x\n -->b<!-- open"),
+            "a b<!-- open")
+        self.assertEqual(srd._drop_html_comments("plain"), "plain")
 
 
 if __name__ == "__main__":
