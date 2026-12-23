@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Secret scanning, store-copy, AI disclosure, and Steam Cloud draft
+  checks no longer take minutes to hours on certain long or malformed
+  text (for example a long run of `-eyJ` or `a-a-a-`, or a draft full
+  of unclosed `<!--`).
+- This changelog lists 1.5.0, 1.6.0, and 1.7.0 separately; their
+  entries had been left under Unreleased.
+
+### Changed
+
+- The GitHub Action uses `actions/setup-python@v7` (needs runner
+  2.327.1 or newer on self-hosted runners).
+
+### Added
+
+- CI runs the tests on Linux and Windows with Python 3.9 and 3.13.
+
+## [1.7.0] - 2026-12-21
+
 ### Added
 
 - Added an artwork completeness profile (`--assets-profile
@@ -24,12 +44,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   under a `.png` name) does not count as present, so `release`
   reports it missing (SRD025) on top of the SRD032 warning.
 
-- Added seven approximate store/library mockups to the HTML artwork
-  preview: store page top, search/list row, home carousel, sale card,
-  library grid, recently played, and library detail with the logo
-  overlaid on the hero and a safe-area guide. Each slot's
-  representative image is embedded once and shared between the contact
-  sheet and the mockups.
+- Added Steam review checklist checks (new check codes SRD087-SRD088):
+  a single huge executable of around 2 GB or more (warning), and
+  external installer/downloader traces such as setup, installer,
+  downloader, bootstrap, patcher, or updater programs and `.msi`,
+  `.pkg`, or `.dmg` packages (warning), in both the build folder and
+  the final depot set. Known common redistributable installers and
+  installers run by an InstallScript are excluded. 136 check codes in
+  total.
+
+- Added platform, architecture, and language declaration cross-checks
+  to `--store-copy` (new check codes SRD089-SRD091): `Platforms`,
+  `Languages`, and `System requirements` sections are checked against
+  the executables in the build. A declared platform with no matching
+  executable is a warning (an undeclared platform's executable is
+  info), 64-bit, Apple Silicon, Intel Mac, or ARM64 claims that no
+  executable satisfies are warnings, and unknown, duplicate, or
+  English-missing language names are warnings while a declared
+  language with no file-name evidence is info. 139 check codes in
+  total.
+
+- Extended the AI disclosure draft check (more SRD036 warnings): the
+  kind of generated content is not named, a live external service does
+  not say how its cost is charged, or live generation covers adult-only
+  sexual content. A draft that only mentions coding or productivity
+  tools counts as "none used".
+
+## [1.6.0] - 2026-12-20
+
+### Added
+
 - Extended the HTML mockups: screenshot thumbnails switch the featured
   screenshot (up to five), the library detail offers five logo positions
   and a safe-area toggle, and a present Page Background is applied behind
@@ -61,25 +105,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   DLLs are reported as SRD086 info instead of missing-DLL errors, since
   declaring the package in Steamworks' Redistributables tab also
   resolves them. 134 check codes in total.
-- Added Steam review checklist checks (new check codes SRD087-SRD088):
-  a single huge executable of around 2 GB or more (warning), and
-  external installer/downloader traces such as setup, installer,
-  downloader, bootstrap, patcher, or updater programs and `.msi`,
-  `.pkg`, or `.dmg` packages (warning), in both the build folder and
-  the final depot set. Known common redistributable installers and
-  installers run by an InstallScript are excluded. 136 check codes in
-  total.
 
-- Added platform, architecture, and language declaration cross-checks
-  to `--store-copy` (new check codes SRD089-SRD091): `Platforms`,
-  `Languages`, and `System requirements` sections are checked against
-  the executables in the build. A declared platform with no matching
-  executable is a warning (an undeclared platform's executable is
-  info), 64-bit, Apple Silicon, Intel Mac, or ARM64 claims that no
-  executable satisfies are warnings, and unknown, duplicate, or
-  English-missing language names are warnings while a declared
-  language with no file-name evidence is info. 139 check codes in
-  total.
+## [1.5.0] - 2026-12-19
+
+### Added
+
+- Added seven approximate store/library mockups to the HTML artwork
+  preview: store page top, search/list row, home carousel, sale card,
+  library grid, recently played, and library detail with the logo
+  overlaid on the hero and a safe-area guide. Each slot's
+  representative image is embedded once and shared between the contact
+  sheet and the mockups.
+- Added present-only checks for the Shortcut Icon (256x256 or 512x512
+  ICO/PNG) and the Mac icon (256x256 or 512x512 ICNS): wrong sizes are
+  SRD026 errors, wrong formats or corrupt containers SRD032 warnings.
+- The GitHub Action publishes `errors`, `warnings`, `infos`, and
+  `suppressed` counts as step outputs, also when the check fails.
 
 ## [1.4.0] - 2026-12-19
 

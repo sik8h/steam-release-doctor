@@ -1114,6 +1114,11 @@ def _is_huge_executable(path, name, size):
 # The ``gh[pousr]_`` prefixes are therefore listed individually
 # (``_secret_candidates`` gates them behind one ``gh`` scan), and
 # ``github_pat_`` is separate because it does not contain ``gh``.
+#
+# A variable-length run that a match can start *inside* (a JWT header,
+# a URL scheme) has an upper bound: otherwise every possible start in
+# a long run rescans the rest of it, and one crafted or merely odd
+# file takes hours.
 SECRET_PATTERNS = [
     ("private key block",
      re.compile(r"-----BEGIN\s+(?:[A-Z]+\s+)?PRIVATE KEY-----"),
@@ -1127,7 +1132,7 @@ SECRET_PATTERNS = [
     ("Slack token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}"),
      (b"xox",)),
     ("JWT",
-     re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
+     re.compile(r"\beyJ[A-Za-z0-9_-]{10,4096}\.[A-Za-z0-9_-]{10,}"
                 r"\.[A-Za-z0-9_-]{10,}\b"),
      (b"eyj",)),
     ("Google API key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),
@@ -1147,7 +1152,7 @@ SECRET_PATTERNS = [
                 r"([A-Za-z0-9._~+/=-]{16,})"),
      (b"bearer",)),
     ("URL basic-auth password",
-     re.compile(r"\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s/@:]+:"
+     re.compile(r"\b[a-zA-Z][a-zA-Z0-9+.-]{0,30}://[^\s/@:]+:"
                 r"([^\s/@]{8,})@[^\s/]+"),
      (b"://",)),
 ]
@@ -5173,9 +5178,9 @@ def check_ai_disclosure(path, required, report):
                    "or state that none was used.")
         return
     # HTML comments are draft notes, not survey answers.
-    body = re.sub(r"<!--.*?-->", " ", text, flags=re.S)
+    body = _drop_html_comments(text)
     if re.search(r"(?i)\b(todos?|tbd|placeholder|lorem ipsum|x{3,})\b"
-                 r"|<insert[^>]*>|_{4,}|미정", body):
+                 r"|<insert[^>]{0,500}>|_{4,}|미정", body):
         report.add("SRD035", "error", str(path),
                    "AI disclosure still contains TODO/TBD placeholders",
                    "Finish the draft before submitting the Content "
@@ -5408,10 +5413,10 @@ _STORE_COPY_LABELS = {
 
 _STORE_COPY_PRICE = re.compile(
     r"[$€£¥₩]\s?\d[\d,]*(?:\.\d+)?"
-    r"|\b\d[\d,]*(?:\.\d+)?\s*(?:USD|EUR|GBP|JPY|KRW|dollars?|euros?)\b"
-    r"|\d[\d,]*\s*(?:원|달러|유로|엔)(?![가-힣])"
+    r"|\b\d[\d,]{0,30}(?:\.\d+)?\s*(?:USD|EUR|GBP|JPY|KRW|dollars?|euros?)\b"
+    r"|\d[\d,]{0,30}\s*(?:원|달러|유로|엔)(?![가-힣])"
     r"|\b\d+(?:\.\d+)?\s*%\s*(?:off|discount)\b"
-    r"|\d+(?:\.\d+)?\s*%\s*할인|할인율|세일\s*가격"
+    r"|\d{1,30}(?:\.\d{1,30})?\s*%\s*할인|할인율|세일\s*가격"
     r"|\bprice\s*[:\-]?\s*[$€£¥₩]?\s?\d",
     re.IGNORECASE)
 
@@ -5432,18 +5437,28 @@ _STORE_COPY_DATE = re.compile(
 
 _STORE_COPY_LINK = re.compile(
     r"https?://\S+|www\.\S+"
-    r"|[\w.+-]+@[\w-]+\.[\w.-]+"
+    r"|[\w.+-]{1,64}@[\w-]+\.[\w.-]+"
     r"|discord(?:\.gg|app\.com/invite|\.com/invite)/\S+"
-    r"|\b[\w-]+\.(?:com|net|org|io|gg|kr|co\.kr)\b",
+    r"|\b[\w-]{1,63}\.(?:com|net|org|io|gg|kr|co\.kr)\b",
     re.IGNORECASE)
 
 _STORE_COPY_PLACEHOLDER = re.compile(
     r"\b(todos?|tbd|placeholder|lorem ipsum|x{3,})\b"
-    r"|<insert[^>]*>|_{4,}|미정", re.IGNORECASE)
+    r"|<insert[^>]{0,500}>|_{4,}|미정", re.IGNORECASE)
 
 SHORT_DESCRIPTION_LIMIT = 300
 STORE_TAGS_MIN = 5
 STORE_TAGS_RECOMMENDED_MAX = 20
+
+
+def _drop_html_comments(text):
+    """Replace <!-- ... --> with a space.
+
+    No comment can end after the last "-->"; not looking further
+    keeps a draft full of unclosed "<!--" from taking hours.
+    """
+    end = text.rfind("-->") + 3
+    return re.sub(r"<!--.*?-->", " ", text[:end], flags=re.S) + text[end:]
 
 
 def _parse_store_copy(text):
@@ -5458,11 +5473,15 @@ def _parse_store_copy(text):
         stripped = line.strip()
         label = None
         value = ""
-        heading = re.match(r"#{1,6}\s*(.+?)\s*:?\s*$", stripped)
+        heading = re.match(r"#{1,6}(.+)$", stripped)
         labelled = re.match(r"([^:#]{1,40}?)\s*:\s*(.*)$", stripped)
-        if heading and heading.group(1).strip().lower() \
-                in _STORE_COPY_LABELS:
-            label = _STORE_COPY_LABELS[heading.group(1).strip().lower()]
+        title = ""
+        if heading:
+            title = heading.group(1).strip()
+            if title.endswith(":"):
+                title = title[:-1].rstrip()
+        if title.lower() in _STORE_COPY_LABELS:
+            label = _STORE_COPY_LABELS[title.lower()]
         elif labelled and labelled.group(1).strip().lower() \
                 in _STORE_COPY_LABELS:
             label = _STORE_COPY_LABELS[labelled.group(1).strip().lower()]
@@ -5798,7 +5817,7 @@ _STORE_LANGUAGES = (
     ("Hindi", ("hindi", "हिन्दी", "힌디어"), ("hindi", "hi", "hin")),
 )
 _LANGUAGE_GRADE_RE = re.compile(
-    r"\(.*?\)|full\s+audio|interface|subtitles?|음성|자막|"
+    r"\(.{0,200}?\)|full\s+audio|interface|subtitles?|음성|자막|"
     r"인터페이스|부분|일부", re.IGNORECASE)
 
 
@@ -5901,7 +5920,7 @@ def _check_platform_cross(path, sections, report, build_entries):
                 "correct the system requirements.")
         if mac_archs and re.search(
                 r"intel[-\s]based\s+mac|intel\s+mac|"
-                r"mac[^.\n]*\bintel\b", sysreq, re.IGNORECASE) \
+                r"mac[^.\n]{0,200}\bintel\b", sysreq, re.IGNORECASE) \
                 and not mac_archs & {"x86", "x86-64"}:
             report.add(
                 "SRD090", "warning", str(path),
@@ -6007,7 +6026,7 @@ def check_store_copy(path, report, build_names=(),
                    "and tags, one labelled section each.")
         return
     # HTML comments are draft notes, not store copy.
-    body = re.sub(r"<!--.*?-->", " ", text, flags=re.S)
+    body = _drop_html_comments(text)
     sections = _parse_store_copy(body)
     copy_names = ("name", "short", "about")
     if _store_copy_match(_STORE_COPY_PLACEHOLDER, sections,
@@ -6216,7 +6235,7 @@ def _cloud_subdirectory_problems(value):
     if ".." in parts:
         problems.append("contains '..' (%r); it must stay under "
                         "the root" % text[:60])
-    for variable in re.findall(r"\{[^}]*\}", text):
+    for variable in re.findall(r"\{[^}]*\}", text[:text.rfind("}") + 1]):
         if variable not in _CLOUD_USER_VARIABLES:
             problems.append(
                 "uses unknown variable %s; only %s are substituted"
